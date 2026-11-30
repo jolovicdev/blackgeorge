@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import concurrent.futures
 import contextlib
 import json
@@ -23,6 +24,7 @@ def get_shared_executor() -> concurrent.futures.ThreadPoolExecutor:
             max_workers=10,
             thread_name_prefix="blackgeorge-tool-",
         )
+        atexit.register(shutdown_executor, False)
     return _shared_executor
 
 
@@ -66,6 +68,8 @@ def _run_sync_call(tool: Tool, args: dict[str, Any]) -> Any:
 
 def _validate_tool_call(call: ToolCall, tool: Tool) -> dict[str, Any]:
     validated = tool.input_model.model_validate(call.arguments)
+    if getattr(tool.input_model, "_exclude_unset", False):
+        return validated.model_dump(exclude_unset=True)
     return validated.model_dump()
 
 
@@ -179,13 +183,7 @@ def _execute_sync_once(tool: Tool, args: dict[str, Any], timeout: float | None) 
             )
         return ToolResult(content=_to_content(validated_result), data=validated_result)
     except Exception as original_exc:
-        if isinstance(original_exc, (ToolExecutionError, ToolTimeoutError, ToolValidationError)):
-            return ToolResult(
-                error=str(original_exc),
-                exception_type=type(original_exc).__name__,
-            )
-        tool_exc = ToolExecutionError(tool.name, str(original_exc), original_exc)
-        return ToolResult(error=str(tool_exc), exception_type=type(tool_exc).__name__)
+        return _execution_error_result(tool, original_exc)
 
 
 def execute_tool(tool: Tool, call: ToolCall) -> ToolResult:
@@ -260,12 +258,12 @@ async def _execute_once(
 
         if cancel_task is not None and cancel_task in done:
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
             return ToolResult(error="Tool execution cancelled", cancelled=True)
 
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
         timeout_exc = ToolTimeoutError(tool.name, timeout or 0)
         return ToolResult(
@@ -275,17 +273,11 @@ async def _execute_once(
         )
     except asyncio.CancelledError:
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
         raise
     except Exception as original_exc:
-        if isinstance(original_exc, (ToolExecutionError, ToolTimeoutError, ToolValidationError)):
-            return ToolResult(
-                error=str(original_exc),
-                exception_type=type(original_exc).__name__,
-            )
-        tool_exc = ToolExecutionError(tool.name, str(original_exc), original_exc)
-        return ToolResult(error=str(tool_exc), exception_type=type(tool_exc).__name__)
+        return _execution_error_result(tool, original_exc)
     finally:
         if cancel_task is not None and not cancel_task.done():
             cancel_task.cancel()

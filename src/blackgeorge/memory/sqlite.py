@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 import threading
@@ -15,6 +16,11 @@ class SQLiteMemoryStore(MemoryStore):
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._closed = False
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            if self._path != ":memory:":
+                with contextlib.suppress(sqlite3.OperationalError):
+                    self._conn.execute("PRAGMA journal_mode = WAL")
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS memories (
@@ -28,7 +34,6 @@ class SQLiteMemoryStore(MemoryStore):
                 )
                 """
             )
-            self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -39,13 +44,13 @@ class SQLiteMemoryStore(MemoryStore):
     def __enter__(self) -> "SQLiteMemoryStore":
         return self
 
-    def __exit__(self, *args: Any) -> None:
+    def __exit__(self, *args: object) -> None:
         self.close()
 
     def write(self, key: str, value: Any, scope: MemoryScope) -> None:
         payload = json.dumps(to_json_value(value), ensure_ascii=True, default=str)
         now = utc_now().isoformat()
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO memories (scope, key, value, created_at, updated_at)
@@ -55,7 +60,6 @@ class SQLiteMemoryStore(MemoryStore):
                 """,
                 (scope, key, payload, now, now),
             )
-            self._conn.commit()
 
     def read(self, key: str, scope: MemoryScope) -> Any | None:
         with self._lock:
@@ -77,11 +81,11 @@ class SQLiteMemoryStore(MemoryStore):
             rows = cursor.fetchall()
         matches: list[tuple[str, Any]] = []
         for key, value in rows:
-            if query in key or query in value:
-                matches.append((key, json.loads(value)))
+            decoded = json.loads(value)
+            if query in key or query in str(decoded):
+                matches.append((key, decoded))
         return matches
 
     def reset(self, scope: MemoryScope) -> None:
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM memories WHERE scope = ?", (scope,))
-            self._conn.commit()

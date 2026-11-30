@@ -67,8 +67,6 @@ class RunConfig:
 
     def with_overrides(self, **kwargs: Any) -> "RunConfig":
         current = dict(self.__dict__)
-        if "events" not in kwargs and current.get("events") is not None:
-            current["events"] = list(current["events"])
         if "stream_options" not in kwargs and current.get("stream_options") is not None:
             current["stream_options"] = dict(current["stream_options"])
         current.update(kwargs)

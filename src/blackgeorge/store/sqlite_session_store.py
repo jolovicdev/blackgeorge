@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 import threading
@@ -17,8 +18,36 @@ def _deserialize_message(payload: str) -> Message:
     return Message.model_validate(json.loads(payload))
 
 
-def _datetime_from_iso(value: str) -> datetime:
-    return datetime.fromisoformat(value)
+def _row_to_session(row: tuple[str, str, str, str, str]) -> SessionRecord:
+    return SessionRecord(
+        session_id=row[0],
+        worker_name=row[1],
+        metadata=json.loads(row[2]),
+        created_at=datetime.fromisoformat(row[3]),
+        updated_at=datetime.fromisoformat(row[4]),
+    )
+
+
+def _insert_messages(
+    conn: sqlite3.Connection, session_id: str, messages: list[Message], now: str
+) -> None:
+    if not messages:
+        return
+    conn.executemany(
+        """
+        INSERT INTO session_messages (id, session_id, message_json, timestamp)
+        VALUES (?, ?, ?, ?)
+        """,
+        [
+            (
+                f"{session_id}_{index}_{new_id()}",
+                session_id,
+                _serialize_message(message),
+                now,
+            )
+            for index, message in enumerate(messages)
+        ],
+    )
 
 
 class SQLiteSessionStore(SessionStore):
@@ -27,6 +56,11 @@ class SQLiteSessionStore(SessionStore):
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._closed = False
+        with self._lock:
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            if self._db_path != ":memory:":
+                with contextlib.suppress(sqlite3.OperationalError):
+                    self._conn.execute("PRAGMA journal_mode = WAL")
         with self._lock, self._conn:
             self._conn.execute(
                 """
@@ -50,6 +84,7 @@ class SQLiteSessionStore(SessionStore):
                 )
                 """
             )
+        with contextlib.suppress(sqlite3.OperationalError), self._lock, self._conn:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sessions_worker ON sessions(worker_name)"
             )
@@ -62,9 +97,6 @@ class SQLiteSessionStore(SessionStore):
                 "ON session_messages(timestamp)"
             )
 
-    def _connect(self) -> sqlite3.Connection:
-        return self._conn
-
     def create_session(
         self,
         session_id: str,
@@ -73,16 +105,17 @@ class SQLiteSessionStore(SessionStore):
     ) -> None:
         now = utc_now().isoformat()
         metadata_json = json.dumps(metadata or {}, ensure_ascii=True)
-        with self._lock:
-            conn = self._connect()
-            with conn:
-                conn.execute(
+        try:
+            with self._lock, self._conn:
+                self._conn.execute(
                     """
                     INSERT INTO sessions (id, worker_name, metadata, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?)
                     """,
                     (session_id, worker_name, metadata_json, now, now),
                 )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"Session '{session_id}' already exists") from exc
 
     def update_session(
         self,
@@ -90,32 +123,29 @@ class SQLiteSessionStore(SessionStore):
         metadata: dict[str, Any] | None = None,
     ) -> None:
         now = utc_now().isoformat()
-        with self._lock:
-            conn = self._connect()
-            with conn:
-                if metadata is not None:
-                    conn.execute(
-                        """
-                        UPDATE sessions
-                        SET metadata = ?, updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (json.dumps(metadata, ensure_ascii=True), now, session_id),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        UPDATE sessions
-                        SET updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (now, session_id),
-                    )
+        with self._lock, self._conn:
+            if metadata is not None:
+                self._conn.execute(
+                    """
+                    UPDATE sessions
+                    SET metadata = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(metadata, ensure_ascii=True), now, session_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE sessions
+                    SET updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, session_id),
+                )
 
     def get_session(self, session_id: str) -> SessionRecord | None:
         with self._lock:
-            conn = self._connect()
-            cursor = conn.execute(
+            cursor = self._conn.execute(
                 """
                 SELECT id, worker_name, metadata, created_at, updated_at
                 FROM sessions WHERE id = ?
@@ -125,13 +155,7 @@ class SQLiteSessionStore(SessionStore):
             row = cursor.fetchone()
         if not row:
             return None
-        return SessionRecord(
-            session_id=row[0],
-            worker_name=row[1],
-            metadata=json.loads(row[2]),
-            created_at=_datetime_from_iso(row[3]),
-            updated_at=_datetime_from_iso(row[4]),
-        )
+        return _row_to_session(row)
 
     def list_sessions(
         self,
@@ -142,88 +166,49 @@ class SQLiteSessionStore(SessionStore):
             raise ValueError("limit must be non-negative")
         row_limit = -1 if limit is None else limit
         with self._lock:
-            conn = self._connect()
             if worker_name is not None:
-                cursor = conn.execute(
+                cursor = self._conn.execute(
                     """
                     SELECT id, worker_name, metadata, created_at, updated_at
                     FROM sessions
                     WHERE worker_name = ?
-                    ORDER BY updated_at DESC
+                    ORDER BY updated_at DESC, rowid DESC
                     LIMIT ?
                     """,
                     (worker_name, row_limit),
                 )
             else:
-                cursor = conn.execute(
+                cursor = self._conn.execute(
                     """
                     SELECT id, worker_name, metadata, created_at, updated_at
                     FROM sessions
-                    ORDER BY updated_at DESC
+                    ORDER BY updated_at DESC, rowid DESC
                     LIMIT ?
                     """,
                     (row_limit,),
                 )
             rows = cursor.fetchall()
-        return [
-            SessionRecord(
-                session_id=row[0],
-                worker_name=row[1],
-                metadata=json.loads(row[2]),
-                created_at=_datetime_from_iso(row[3]),
-                updated_at=_datetime_from_iso(row[4]),
-            )
-            for row in rows
-        ]
+        return [_row_to_session(row) for row in rows]
 
     def delete_session(self, session_id: str) -> None:
-        with self._lock:
-            conn = self._connect()
-            with conn:
-                conn.execute("DELETE FROM session_messages WHERE session_id = ?", (session_id,))
-                conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM session_messages WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
     def add_messages(self, session_id: str, messages: list[Message]) -> None:
         now = utc_now().isoformat()
-        with self._lock:
-            conn = self._connect()
-            with conn:
-                for i, message in enumerate(messages):
-                    message_id = f"{session_id}_{i}_{new_id()}"
-                    conn.execute(
-                        """
-                        INSERT INTO session_messages (id, session_id, message_json, timestamp)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (message_id, session_id, _serialize_message(message), now),
-                    )
+        with self._lock, self._conn:
+            _insert_messages(self._conn, session_id, messages, now)
 
     def replace_messages(self, session_id: str, messages: list[Message]) -> None:
         now = utc_now().isoformat()
-        with self._lock:
-            conn = self._connect()
-            with conn:
-                conn.execute("DELETE FROM session_messages WHERE session_id = ?", (session_id,))
-                conn.executemany(
-                    """
-                    INSERT INTO session_messages (id, session_id, message_json, timestamp)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    [
-                        (
-                            f"{session_id}_{index}_{new_id()}",
-                            session_id,
-                            _serialize_message(message),
-                            now,
-                        )
-                        for index, message in enumerate(messages)
-                    ],
-                )
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM session_messages WHERE session_id = ?", (session_id,))
+            _insert_messages(self._conn, session_id, messages, now)
 
     def get_messages(self, session_id: str) -> list[Message]:
         with self._lock:
-            conn = self._connect()
-            cursor = conn.execute(
+            cursor = self._conn.execute(
                 """
                 SELECT message_json FROM session_messages
                 WHERE session_id = ?

@@ -97,21 +97,21 @@ def _extract_chat_image_response(response: object) -> dict[str, str]:
     return result
 
 
+def _chat_image_kwargs(prompt: str, model: str) -> dict[str, object]:
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "modalities": ["image", "text"],
+    }
+
+
 def _generate_via_chat_completion(prompt: str, model: str) -> dict[str, str]:
-    response = litellm.completion(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        modalities=["image", "text"],
-    )
+    response = litellm.completion(**_chat_image_kwargs(prompt, model))
     return _extract_chat_image_response(response)
 
 
 async def _agenerate_via_chat_completion(prompt: str, model: str) -> dict[str, str]:
-    response = await litellm.acompletion(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        modalities=["image", "text"],
-    )
+    response = await litellm.acompletion(**_chat_image_kwargs(prompt, model))
     return _extract_chat_image_response(response)
 
 

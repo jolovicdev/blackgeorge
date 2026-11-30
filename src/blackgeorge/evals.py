@@ -49,14 +49,16 @@ async def aevaluate(
     for case in cases:
         report = await desk.arun(runner, case.job)
         score = None
+        judge_failed = False
         if judge is not None and rubric is not None and report.status == "completed":
+            answer = report.content if report.content is not None else report.data
             judge_report = await desk.arun(
                 judge,
                 Job(
                     input={
                         "rubric": rubric,
                         "task": case.job.input,
-                        "answer": report.content,
+                        "answer": answer,
                     },
                     expected_output="A score from 0.0 to 1.0 with reasoning",
                     response_schema=JudgeScore,
@@ -65,6 +67,8 @@ async def aevaluate(
             score = 0.0
             if judge_report.status == "completed" and judge_report.data is not None:
                 score = float(judge_report.data.score)
+            else:
+                judge_failed = True
         failures: list[str] = []
         if report.status != "completed":
             failures.append(f"status: expected completed, got {report.status}")
@@ -74,7 +78,9 @@ async def aevaluate(
                 failures.append(f"missing content substring: {needle!r}")
         if case.check is not None and not case.check(report):
             failures.append("check returned False")
-        if score is not None and score < min_score:
+        if judge_failed:
+            failures.append("judge run failed")
+        elif score is not None and score < min_score:
             failures.append(f"score {score:.2f} below {min_score:.2f}")
         results.append(EvalResult(case.name, not failures, tuple(failures), report, score))
     return results

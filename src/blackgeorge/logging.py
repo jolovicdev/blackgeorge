@@ -12,7 +12,7 @@ class StructuredLogger:
 
         if not self.logger.handlers:
             handler = logging.StreamHandler()
-            handler.setLevel(level)
+            handler.setLevel(logging.NOTSET)
             self.logger.addHandler(handler)
 
     def with_context(self, **kwargs: Any) -> "StructuredLogger":
@@ -21,30 +21,34 @@ class StructuredLogger:
         new_logger.logger = self.logger
         return new_logger
 
-    def _format(self, level: str, message: str, **kwargs: Any) -> str:
+    def _format(self, level: str, message: str, fields: dict[str, Any]) -> str:
         record = {
+            **self.context,
+            **fields,
             "timestamp": datetime.now(UTC).isoformat(),
             "level": level,
             "message": message,
-            **self.context,
-            **kwargs,
         }
         return json.dumps(record, default=str)
 
+    def _log(self, level_no: int, level_name: str, message: str, fields: dict[str, Any]) -> None:
+        if self.logger.isEnabledFor(level_no):
+            self.logger.log(level_no, self._format(level_name, message, fields))
+
     def debug(self, message: str, **kwargs: Any) -> None:
-        self.logger.debug(self._format("DEBUG", message, **kwargs))
+        self._log(logging.DEBUG, "DEBUG", message, kwargs)
 
     def info(self, message: str, **kwargs: Any) -> None:
-        self.logger.info(self._format("INFO", message, **kwargs))
+        self._log(logging.INFO, "INFO", message, kwargs)
 
     def warning(self, message: str, **kwargs: Any) -> None:
-        self.logger.warning(self._format("WARNING", message, **kwargs))
+        self._log(logging.WARNING, "WARNING", message, kwargs)
 
     def error(self, message: str, **kwargs: Any) -> None:
-        self.logger.error(self._format("ERROR", message, **kwargs))
+        self._log(logging.ERROR, "ERROR", message, kwargs)
 
     def critical(self, message: str, **kwargs: Any) -> None:
-        self.logger.critical(self._format("CRITICAL", message, **kwargs))
+        self._log(logging.CRITICAL, "CRITICAL", message, kwargs)
 
 
 def get_logger(name: str, level: int = logging.INFO) -> StructuredLogger:

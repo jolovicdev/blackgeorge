@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from blackgeorge.adapters.base import ModelResponse
+from blackgeorge.adapters.base import BaseModelAdapter, ModelResponse
 from blackgeorge.core.job import Job
 from blackgeorge.core.report import Report
 from blackgeorge.core.tool_call import ToolCall
@@ -15,7 +15,7 @@ from blackgeorge.store.in_memory import InMemoryRunStore
 from blackgeorge.store.sqlite import SQLiteRunStore
 from blackgeorge.tools import tool
 from blackgeorge.worker import Worker
-from blackgeorge.workflow import Condition, Loop, Parallel, Step
+from blackgeorge.workflow import Condition, Loop, Parallel, Router, Step
 from blackgeorge.workflow.context import WorkflowContext
 from blackgeorge.workflow.result import StepOutput
 from blackgeorge.workforce import Workforce
@@ -697,3 +697,193 @@ def test_nested_condition_sees_outputs_from_earlier_branch_steps() -> None:
     assert report.status == "completed"
     assert report.content is not None
     assert "[step 2] second" in report.content
+
+
+@pytest.mark.asyncio
+async def test_flow_supports_concurrent_arun_with_isolated_run_ids() -> None:
+    import asyncio
+
+    class SlowEchoAdapter(BaseModelAdapter):
+        async def acomplete(self, **kwargs: Any) -> ModelResponse:
+            await asyncio.sleep(0.02)
+            text = kwargs["messages"][-1]["content"]
+            return ModelResponse(content=f"echo:{text}", tool_calls=[], usage={}, raw={})
+
+    store = InMemoryRunStore()
+    desk = Desk(model="fake", adapter=SlowEchoAdapter(), run_store=store)
+    flow = desk.flow([Step(Worker(name="W", model="fake"))])
+
+    report_a, report_b = await asyncio.gather(
+        flow.arun(Job(input="alpha")),
+        flow.arun(Job(input="beta")),
+    )
+
+    assert report_a.run_id != report_b.run_id
+    assert report_a.content == "echo:alpha"
+    assert report_b.content == "echo:beta"
+    assert all(e.run_id == report_a.run_id for e in report_a.events)
+    assert all(e.run_id == report_b.run_id for e in report_b.events)
+
+
+@pytest.mark.asyncio
+async def test_router_supports_async_selector() -> None:
+    responses = [ModelResponse(content="routed", tool_calls=[], usage={}, raw={})]
+    desk = Desk(model="fake", adapter=FakeAdapter(responses), run_store=InMemoryRunStore())
+    worker = Worker(name="Target", model="fake")
+
+    async def pick(_ctx: Any) -> str:
+        return "go"
+
+    report = await desk.flow([Router(pick, {"go": [Step(worker)]})]).arun(Job(input="hi"))
+    assert report.status == "completed"
+    assert report.content == "routed"
+
+
+@pytest.mark.asyncio
+async def test_parallel_cancels_siblings_when_branch_raises() -> None:
+    import asyncio
+
+    cancelled = False
+
+    class BranchAdapter(BaseModelAdapter):
+        async def acomplete(self, **kwargs: Any) -> ModelResponse:
+            nonlocal cancelled
+            text = kwargs["messages"][-1]["content"]
+            if text == "fail":
+                raise RuntimeError("branch boom")
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            return ModelResponse(content="slow", tool_calls=[], usage={}, raw={})
+
+    store = InMemoryRunStore()
+    desk = Desk(model="fake", adapter=BranchAdapter(), run_store=store)
+    flow = desk.flow(
+        [
+            Parallel(
+                Step(Worker(name="Slow", model="fake"), job_builder=lambda _c: Job(input="slow")),
+                Step(Worker(name="Fail", model="fake"), job_builder=lambda _c: Job(input="fail")),
+            )
+        ]
+    )
+    with pytest.raises(RuntimeError, match="branch boom"):
+        await flow.arun(Job(input="go"))
+
+    assert cancelled is True
+    runs = store.list_runs()
+    assert len(runs) == 1
+    assert runs[0].status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_cancelling_flow_during_drain_preserves_paused_state_and_allows_resume() -> None:
+    import asyncio
+
+    @tool(requires_confirmation=True)
+    def risky(action: str) -> str:
+        return f"did:{action}"
+
+    handler_entered = asyncio.Event()
+    never_release = asyncio.Event()
+
+    async def blocking_handler(_event: Any) -> None:
+        handler_entered.set()
+        await never_release.wait()
+
+    store = InMemoryRunStore()
+    desk = Desk(
+        model="fake",
+        adapter=FakeAdapter(
+            [
+                ModelResponse(
+                    content=None,
+                    tool_calls=[ToolCall(id="c1", name="risky", arguments={"action": "go"})],
+                ),
+                ModelResponse(content="resumed ok"),
+            ]
+        ),
+        run_store=store,
+    )
+    desk.event_bus.subscribe("run.paused", blocking_handler)
+    worker = Worker(name="W", model="fake", tools=[risky])
+    flow = desk.flow([Step(worker)])
+
+    task = asyncio.create_task(flow.arun(Job(input="start")))
+    await asyncio.wait_for(handler_entered.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    desk.event_bus.unsubscribe("run.paused", blocking_handler)
+    never_release.set()
+
+    runs = store.list_runs()
+    assert len(runs) == 1
+    record = runs[0]
+    assert record.status == "paused"
+    assert record.state is not None
+
+    paused_report = Report(
+        run_id=record.run_id,
+        status="paused",
+        pending_action=record.state.pending_action,
+    )
+    resumed = await flow.aresume(paused_report, True)
+    assert resumed.status == "completed"
+    assert resumed.content == "resumed ok"
+
+
+def test_flow_resume_does_not_leak_tools_override_between_steps() -> None:
+    @tool(requires_confirmation=True)
+    def risky1() -> str:
+        return "r1"
+
+    @tool(requires_confirmation=True)
+    def risky2() -> str:
+        return "r2"
+
+    seen_tools: list[list[str]] = []
+
+    class RecordingAdapter(BaseModelAdapter):
+        def __init__(self) -> None:
+            self.responses = iter(
+                [
+                    ModelResponse(
+                        content=None,
+                        tool_calls=[ToolCall(id="1", name="risky1", arguments={})],
+                    ),
+                    ModelResponse(content="step1 done"),
+                    ModelResponse(
+                        content=None,
+                        tool_calls=[ToolCall(id="2", name="risky2", arguments={})],
+                    ),
+                    ModelResponse(content="step2 done"),
+                ]
+            )
+
+        async def acomplete(self, **kwargs: Any) -> ModelResponse:
+            tools_param = kwargs.get("tools") or []
+            seen_tools.append([item["function"]["name"] for item in tools_param])
+            return next(self.responses)
+
+    desk = Desk(model="fake", adapter=RecordingAdapter(), run_store=InMemoryRunStore())
+    worker1 = Worker(name="W1", model="fake")
+    worker2 = Worker(name="W2", model="fake", tools=[risky2])
+    flow = desk.flow(
+        [
+            Step(worker1, job_builder=lambda _c: Job(input="s1", tools_override=[risky1])),
+            Step(worker2, job_builder=lambda _c: Job(input="s2", tools_override=["risky2"])),
+        ]
+    )
+
+    paused1 = flow.run(Job(input="start"))
+    assert paused1.status == "paused"
+    paused2 = desk.resume(paused1, True)
+    assert paused2.status == "paused"
+    completed = desk.resume(paused2, True)
+
+    assert completed.status == "completed"
+    assert seen_tools == [["risky1"], ["risky1"], ["risky2"], ["risky2"]]
+    assert paused1.run_id not in desk._runtime_tools_overrides

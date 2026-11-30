@@ -1,4 +1,3 @@
-import asyncio
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -55,7 +54,7 @@ class Channel:
         content: Any,
         metadata: dict[str, Any] | None = None,
     ) -> ChannelMessage:
-        return await asyncio.to_thread(self.send, sender, recipient, content, metadata)
+        return self.send(sender, recipient, content, metadata)
 
     def broadcast(
         self,
@@ -81,7 +80,7 @@ class Channel:
         content: Any,
         metadata: dict[str, Any] | None = None,
     ) -> ChannelMessage:
-        return await asyncio.to_thread(self.broadcast, sender, content, metadata)
+        return self.broadcast(sender, content, metadata)
 
     def receive(
         self,
@@ -93,7 +92,6 @@ class Channel:
             raise ValueError("broadcast_mode must be 'one_shot' or 'all'")
         with self._lock:
             direct = list(self._messages.get(recipient, []))
-            broadcasts = list(self._broadcast)
             if clear:
                 self._messages[recipient] = []
             if broadcast_mode == "one_shot":
@@ -112,7 +110,7 @@ class Channel:
         clear: bool = True,
         broadcast_mode: BroadcastMode = "one_shot",
     ) -> list[ChannelMessage]:
-        return await asyncio.to_thread(self.receive, recipient, clear, broadcast_mode)
+        return self.receive(recipient, clear, broadcast_mode)
 
     def peek(self, recipient: str) -> list[ChannelMessage]:
         return self.receive(recipient, clear=False)
@@ -131,7 +129,7 @@ class Channel:
                 self._broadcast_positions[recipient] = len(self._broadcast)
 
     async def aclear(self, recipient: str | None = None) -> None:
-        await asyncio.to_thread(self.clear, recipient)
+        self.clear(recipient)
 
     def all_messages(self) -> list[ChannelMessage]:
         with self._lock:
@@ -142,4 +140,4 @@ class Channel:
         return deepcopy(sorted(all_msgs, key=lambda message: message.timestamp))
 
     async def aall_messages(self) -> list[ChannelMessage]:
-        return await asyncio.to_thread(self.all_messages)
+        return self.all_messages()

@@ -1,3 +1,5 @@
+import pytest
+
 from blackgeorge.collaboration.blackboard import Blackboard
 from blackgeorge.collaboration.channel import Channel
 from blackgeorge.collaboration.tools import (
@@ -299,3 +301,29 @@ def test_blackboard_tools_round_trip() -> None:
     read_result = execute_tool(read_tool, read_call)
     assert read_result.error is None
     assert read_result.data == 42
+
+
+@pytest.mark.asyncio
+async def test_blackboard_awrite_runs_callbacks_off_event_loop() -> None:
+    import asyncio
+    import threading
+
+    loop_thread = threading.current_thread()
+    callback_threads: list[threading.Thread] = []
+    callback_saw_running_loop: list[bool] = []
+
+    def callback(_key: str, _value: object, _author: str) -> None:
+        callback_threads.append(threading.current_thread())
+        try:
+            asyncio.get_running_loop()
+            callback_saw_running_loop.append(True)
+        except RuntimeError:
+            callback_saw_running_loop.append(False)
+
+    bb = Blackboard()
+    await bb.asubscribe("result", callback)
+    await bb.awrite("result", {"ok": True}, "worker")
+
+    assert len(callback_threads) == 1
+    assert callback_threads[0] is not loop_thread
+    assert callback_saw_running_loop == [False]

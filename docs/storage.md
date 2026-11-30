@@ -68,6 +68,7 @@ The default run store uses SQLite and writes to `.blackgeorge/blackgeorge.db` un
 
 - Inputs, outputs, and state are serialized as JSON.
 - Events are stored in a separate table and returned in timestamp order.
+- File-backed SQLite stores configure `busy_timeout = 5000` and enable WAL journal mode when writable (falling back cleanly on read-only databases).
 
 ## InMemoryRunStore
 

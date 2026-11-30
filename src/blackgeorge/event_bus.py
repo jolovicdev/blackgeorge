@@ -12,7 +12,7 @@ EventHandler = Callable[[Event], Any]
 class EventBus:
     def __init__(self) -> None:
         self._handlers: dict[str, list[EventHandler]] = {}
-        self._pending: dict[asyncio.Future[Any], str | None] = {}
+        self._pending: dict[asyncio.Future[Any], tuple[str | None, str | None]] = {}
         self._errors: list[EventHandlerError] = []
         self._logger = get_logger("blackgeorge.event_bus")
 
@@ -39,31 +39,41 @@ class EventBus:
                 self._record_error(event.type, exc)
                 continue
             if isinstance(result, Awaitable):
-                self._run_async(result, event.type)
+                self._run_async(result, event.type, event.run_id)
 
-    def _run_async(self, awaitable: Awaitable[Any], event_type: str | None) -> None:
+    def _run_async(
+        self,
+        awaitable: Awaitable[Any],
+        event_type: str | None,
+        run_id: str | None = None,
+    ) -> None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             if isinstance(awaitable, asyncio.Future) and awaitable.get_loop().is_running():
-                self._track_task(awaitable, event_type)
+                self._track_task(awaitable, event_type, run_id)
                 return
             try:
                 asyncio.run(self._await(awaitable))
             except asyncio.CancelledError:
                 return
-            except BaseException as exc:
+            except Exception as exc:
                 self._record_error(event_type, exc)
             return
         task = asyncio.ensure_future(awaitable, loop=loop)
-        self._track_task(task, event_type)
+        self._track_task(task, event_type, run_id)
 
-    def _track_task(self, task: asyncio.Future[Any], event_type: str | None) -> None:
-        self._pending[task] = event_type
+    def _track_task(
+        self,
+        task: asyncio.Future[Any],
+        event_type: str | None,
+        run_id: str | None = None,
+    ) -> None:
+        self._pending[task] = (event_type, run_id)
         task.add_done_callback(self._handle_task)
 
     def _handle_task(self, task: asyncio.Future[Any]) -> None:
-        event_type = self._pending.pop(task, None)
+        event_type, _ = self._pending.pop(task, (None, None))
         if task.cancelled():
             return
         exc = task.exception()
@@ -100,13 +110,22 @@ class EventBus:
     def clear_errors(self) -> None:
         self._errors.clear()
 
-    async def await_pending(self, *, raise_on_error: bool = False) -> list[EventHandlerError]:
+    async def await_pending(
+        self,
+        *,
+        raise_on_error: bool = False,
+        run_id: str | None = None,
+    ) -> list[EventHandlerError]:
         loop = asyncio.get_running_loop()
+        current_task = asyncio.current_task(loop)
         while True:
             pending = [
                 future
-                for future in list(self._pending)
-                if not future.done() and future.get_loop() is loop
+                for future, (_, task_run_id) in list(self._pending.items())
+                if not future.done()
+                and future.get_loop() is loop
+                and future is not current_task
+                and (run_id is None or task_run_id == run_id)
             ]
             if not pending:
                 break

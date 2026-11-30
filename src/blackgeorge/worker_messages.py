@@ -115,59 +115,61 @@ def system_message(instructions: str | None, job: Job) -> str | None:
     return "\n\n".join(parts)
 
 
-def chunk_content(chunk: Any) -> str | None:
-    if isinstance(chunk, dict):
-        choices = chunk.get("choices") or []
-        if not choices:
-            return None
-        delta = choices[0].get("delta") or {}
-        return delta.get("content")
-    choices = getattr(chunk, "choices", [])
+def _chunk_delta(chunk: Any) -> Any:
+    choices = chunk.get("choices") if isinstance(chunk, dict) else getattr(chunk, "choices", None)
     if not choices:
         return None
-    delta = getattr(choices[0], "delta", None)
+    choice = choices[0]
+    return choice.get("delta") if isinstance(choice, dict) else getattr(choice, "delta", None)
+
+
+def _delta_field(chunk: Any, key: str) -> Any:
+    delta = _chunk_delta(chunk)
     if delta is None:
         return None
-    return getattr(delta, "content", None)
+    return delta.get(key) if isinstance(delta, dict) else getattr(delta, key, None)
+
+
+def chunk_content(chunk: Any) -> str | None:
+    value = _delta_field(chunk, "content")
+    return value if isinstance(value, str) else None
 
 
 def chunk_usage(chunk: Any) -> dict[str, Any] | None:
-    if isinstance(chunk, dict):
-        return chunk.get("usage")
-    return getattr(chunk, "usage", None)
+    usage = chunk.get("usage") if isinstance(chunk, dict) else getattr(chunk, "usage", None)
+    if usage is None:
+        return None
+    dumped: dict[str, Any] | None = None
+    if isinstance(usage, dict):
+        dumped = usage
+    elif isinstance(usage, BaseModel):
+        dumped = usage.model_dump(mode="json", warnings=False)
+    else:
+        model_dump = getattr(usage, "model_dump", None)
+        if callable(model_dump):
+            candidate = model_dump(mode="json", warnings=False)
+            if isinstance(candidate, dict):
+                dumped = candidate
+        else:
+            raw_dict = getattr(usage, "__dict__", None)
+            if isinstance(raw_dict, dict):
+                dumped = {
+                    key: value
+                    for key, value in raw_dict.items()
+                    if not key.startswith("_") and value is not None
+                }
+    if not dumped or not any(value is not None for value in dumped.values()):
+        return None
+    return dumped
 
 
 def chunk_reasoning_content(chunk: Any) -> str | None:
-    if isinstance(chunk, dict):
-        choices = chunk.get("choices") or []
-        if not choices:
-            return None
-        delta = choices[0].get("delta") or {}
-        return delta.get("reasoning_content")
-    choices = getattr(chunk, "choices", [])
-    if not choices:
-        return None
-    delta = getattr(choices[0], "delta", None)
-    if delta is None:
-        return None
-    return getattr(delta, "reasoning_content", None)
+    value = _delta_field(chunk, "reasoning_content")
+    return value if isinstance(value, str) else None
 
 
 def chunk_thinking_blocks(chunk: Any) -> list[dict[str, Any]] | None:
-    if isinstance(chunk, dict):
-        choices = chunk.get("choices") or []
-        if not choices:
-            return None
-        delta = choices[0].get("delta") or {}
-        blocks = delta.get("thinking_blocks")
-    else:
-        choices = getattr(chunk, "choices", [])
-        if not choices:
-            return None
-        delta = getattr(choices[0], "delta", None)
-        if delta is None:
-            return None
-        blocks = getattr(delta, "thinking_blocks", None)
+    blocks = _delta_field(chunk, "thinking_blocks")
     if isinstance(blocks, dict):
         return [dict(blocks)]
     if isinstance(blocks, list):
@@ -182,24 +184,25 @@ def structured_content(value: Any) -> str:
     return json.dumps(to_json_value(value), ensure_ascii=True, default=str)
 
 
+def _dump_json_or_str(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=True, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def tool_message(result: ToolResult | dict[str, Any], tool_call: ToolCall) -> Message:
     if isinstance(result, ToolResult):
         if result.content is not None:
             content = result.content
         elif result.data is not None:
-            try:
-                content = json.dumps(result.data, ensure_ascii=True, default=str)
-            except TypeError:
-                content = str(result.data)
+            content = _dump_json_or_str(result.data)
         elif result.error is not None:
             content = result.error
         else:
             content = ""
     else:
-        try:
-            content = json.dumps(result, ensure_ascii=True, default=str)
-        except TypeError:
-            content = str(result)
+        content = _dump_json_or_str(result)
     return Message(role="tool", content=content, tool_call_id=tool_call.id)
 
 
@@ -238,7 +241,3 @@ def emit_assistant_message(
     if message.tool_calls:
         payload["tool_calls"] = tool_call_summaries(message.tool_calls)
     emit(EventType.ASSISTANT_MESSAGE, worker_name, payload)
-
-
-def ensure_content(value: str | None) -> str:
-    return value or ""

@@ -4,7 +4,6 @@ from typing import Any
 
 from blackgeorge.adapters.base import ModelResponse
 from blackgeorge.config import RunConfig
-from blackgeorge.core.event import Event
 from blackgeorge.core.event_types import EventType
 from blackgeorge.core.job import Job
 from blackgeorge.core.message import Message
@@ -29,7 +28,6 @@ class LoopState:
     messages: list[Message]
     tool_calls: list[ToolCall]
     metrics: dict[str, Any]
-    events: list[Event]
     errors: list[str]
     iteration: int = 0
     context_summaries: int = 0
@@ -61,7 +59,7 @@ class CompletionContext:
         self,
         apply_summary: Callable[[], Awaitable[bool]],
     ) -> Report | None:
-        decision = await aresolve_context_retry(
+        report = await aresolve_context_retry(
             config=self.config,
             worker_name=self.state.worker_name,
             messages=self.state.messages,
@@ -72,8 +70,8 @@ class CompletionContext:
             context_summaries=self.state.context_summaries,
             apply_summary=apply_summary,
         )
-        if decision.report is not None:
-            return decision.report
+        if report is not None:
+            return report
         self.state.increment_context_summaries()
         return None
 

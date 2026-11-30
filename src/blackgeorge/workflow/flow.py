@@ -1,12 +1,17 @@
 import asyncio
+import contextvars
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from blackgeorge.async_utils import ensure_not_running_loop
 from blackgeorge.config import RunConfig
 from blackgeorge.core.event import Event
+from blackgeorge.core.event_types import EventType
 from blackgeorge.core.job import Job
+from blackgeorge.core.message import Message
 from blackgeorge.core.report import Report
 from blackgeorge.core.serialization import to_json_value
+from blackgeorge.core.tool_call import ToolCall
 from blackgeorge.core.usage import restore_totals, with_run_metrics
 from blackgeorge.store.state import RunState
 from blackgeorge.utils import new_id
@@ -31,40 +36,83 @@ if TYPE_CHECKING:
     from blackgeorge.desk import Desk
 
 
+@dataclass
+class _FlowRunContext:
+    run_id: str
+    events: list[Event] = field(default_factory=list)
+    usage_totals: dict[str, Any] = field(default_factory=dict)
+    stream: bool = False
+
+
 class Flow:
     def __init__(self, desk: "Desk", steps: list[Executable], name: str | None = None) -> None:
         self.desk = desk
         self.steps = list(steps)
         self.name = name or "flow"
-        self._run_id = ""
-        self._events: list[Event] = []
-        self._usage_totals: dict[str, Any] = {}
-        self._stream: bool = False
+        self._ctx_var: contextvars.ContextVar[_FlowRunContext | None] = contextvars.ContextVar(
+            f"blackgeorge_flow_ctx_{id(self)}", default=None
+        )
+
+    def _ctx(self) -> _FlowRunContext:
+        ctx = self._ctx_var.get()
+        if ctx is None:
+            raise RuntimeError("Flow has no active run context")
+        return ctx
+
+    @property
+    def _run_id(self) -> str:
+        ctx = self._ctx_var.get()
+        return ctx.run_id if ctx is not None else ""
+
+    @property
+    def _events(self) -> list[Event]:
+        ctx = self._ctx_var.get()
+        return ctx.events if ctx is not None else []
+
+    @property
+    def _usage_totals(self) -> dict[str, Any]:
+        ctx = self._ctx_var.get()
+        return ctx.usage_totals if ctx is not None else {}
+
+    @property
+    def _stream(self) -> bool:
+        ctx = self._ctx_var.get()
+        return ctx.stream if ctx is not None else False
 
     def emit(self, event_type: str, source: str, payload: dict[str, Any]) -> None:
-        if not self._run_id:
+        ctx = self._ctx_var.get()
+        if ctx is None or not ctx.run_id:
             return
-        self.desk.emit(self._events, self._run_id, event_type, source, payload)
+        self.desk.emit(ctx.events, ctx.run_id, event_type, source, payload)
+
+    def _failed_report(
+        self,
+        *,
+        run_id: str,
+        error: str,
+        messages: list[Message] | None = None,
+        tool_calls: list[ToolCall] | None = None,
+        metrics: dict[str, Any] | None = None,
+        events: list[Event] | None = None,
+    ) -> Report:
+        return Report(
+            run_id=run_id,
+            status="failed",
+            content=None,
+            data=None,
+            messages=list(messages) if messages else [],
+            tool_calls=list(tool_calls) if tool_calls else [],
+            metrics=metrics or {},
+            events=events if events is not None else self._events,
+            pending_action=None,
+            errors=[error],
+        )
 
     def _make_run_config(self, stream: bool) -> RunConfig:
-        return RunConfig(
-            adapter=self.desk.adapter,
+        ctx = self._ctx()
+        return self.desk._make_run_config(ctx.run_id, ctx.events, stream).with_overrides(
             emit=self.emit,
-            run_id=self._run_id,
-            events=self._events,
-            temperature=self.desk.temperature,
-            max_tokens=self.desk.max_tokens,
-            stream=stream,
-            stream_options={"include_usage": True} if stream else None,
-            structured_output_retries=self.desk.structured_output_retries,
-            max_iterations=self.desk.max_iterations,
-            max_tool_calls=self.desk.max_tool_calls,
-            num_retries=self.desk.num_retries,
-            respect_context_window=self.desk.respect_context_window,
-            max_context_messages=self.desk.max_context_messages,
-            max_cost_usd=self.desk.max_cost_usd,
-            default_model=self.desk.model,
-            usage_totals=self._usage_totals,
+            usage_totals=ctx.usage_totals,
         )
 
     async def run_runner(
@@ -73,13 +121,23 @@ class Flow:
         job: Job,
     ) -> tuple[Report, RunState | None]:
         config = self._make_run_config(self._stream)
+        prepared_job = self.desk.prepare_job(runner, job)
         if isinstance(runner, Worker):
             self.desk.register_worker(runner)
+            report, state = await runner.arun(config, prepared_job)
         elif isinstance(runner, Workforce):
             self.desk.register_workforce(runner)
+
+            async def drain_handlers() -> None:
+                await self.desk.event_bus.await_pending(run_id=config.run_id)
+
+            report, state = await runner.arun(
+                config,
+                prepared_job,
+                drain_async_handlers=drain_handlers,
+            )
         else:
             raise TypeError("Runner must be Worker or Workforce")
-        report, state = await runner.arun(config, self.desk.prepare_job(runner, job))
         self.desk.record_memory(runner, report)
         return report, state
 
@@ -93,52 +151,34 @@ class Flow:
         if state.runner_type == "worker":
             worker = self.desk.get_worker(state.runner_name)
             if worker is None:
-                report = Report(
+                return self._failed_report(
                     run_id=state.run_id,
-                    status="failed",
-                    content=None,
-                    data=None,
+                    error="Worker not registered",
                     messages=state.messages,
                     tool_calls=state.tool_calls,
                     metrics=state.metrics,
-                    events=self._events,
-                    pending_action=None,
-                    errors=["Worker not registered"],
-                )
-                return report, None
+                ), None
             report, updated_state = await worker.aresume(config, state, decision_or_input)
             self.desk.record_memory(worker, report)
             return report, updated_state
         if state.runner_type == "workforce":
             workforce = self.desk.get_workforce(state.runner_name)
             if workforce is None:
-                report = Report(
+                return self._failed_report(
                     run_id=state.run_id,
-                    status="failed",
-                    content=None,
-                    data=None,
+                    error="Workforce not registered",
                     messages=state.messages,
                     tool_calls=state.tool_calls,
                     metrics=state.metrics,
-                    events=self._events,
-                    pending_action=None,
-                    errors=["Workforce not registered"],
-                )
-                return report, None
+                ), None
             return await workforce.aresume(config, state, decision_or_input)
-        report = Report(
+        return self._failed_report(
             run_id=state.run_id,
-            status="failed",
-            content=None,
-            data=None,
+            error="Unknown runner type",
             messages=state.messages,
             tool_calls=state.tool_calls,
             metrics=state.metrics,
-            events=self._events,
-            pending_action=None,
-            errors=["Unknown runner type"],
-        )
-        return report, None
+        ), None
 
     def _build_flow_state(
         self,
@@ -216,7 +256,7 @@ class Flow:
         return normalized
 
     def _emit_run_failed(self, report: Report) -> None:
-        self.desk.emit(self._events, self._run_id, "run.failed", self.name, {})
+        self.desk.emit(self._events, self._run_id, EventType.RUN_FAILED, self.name, {})
         self.desk.run_store.update_run(
             self._run_id,
             "failed",
@@ -227,7 +267,7 @@ class Flow:
         self.desk.unregister_flow_run(self._run_id)
 
     def _emit_run_completed(self, report: Report) -> None:
-        self.desk.emit(self._events, self._run_id, "run.completed", self.name, {})
+        self.desk.emit(self._events, self._run_id, EventType.RUN_COMPLETED, self.name, {})
         self.desk.run_store.update_run(
             self._run_id,
             "completed",
@@ -269,7 +309,8 @@ class Flow:
             )
             self._emit_run_failed(failed)
             return failed
-        self.desk.emit(self._events, self._run_id, "run.paused", self.name, {})
+        self.desk._remember_runtime_tools_override(self._run_id, step_state)
+        self.desk.emit(self._events, self._run_id, EventType.RUN_PAUSED, self.name, {})
         self.desk.run_store.update_run(
             self._run_id,
             "paused",
@@ -294,21 +335,14 @@ class Flow:
             report = result.report
             if report.status == "paused":
                 if result.state is None:
-                    failed = Report(
+                    failed = self._failed_report(
                         run_id=self._run_id,
-                        status="failed",
-                        content=None,
-                        data=None,
+                        error="Missing runner state",
                         messages=report.messages,
                         tool_calls=report.tool_calls,
                         metrics=report.metrics,
-                        events=self._events,
-                        pending_action=None,
-                        errors=["Missing runner state"],
                     )
-                    self.desk.emit(self._events, self._run_id, "run.failed", self.name, {})
-                    self.desk.run_store.update_run(self._run_id, "failed", None, None, None)
-                    self.desk.unregister_flow_run(self._run_id)
+                    self._emit_run_failed(failed)
                     return failed
                 continuations = list(result.continuations)
                 tail = normalized[result_index + 1 :]
@@ -353,21 +387,11 @@ class Flow:
 
     def _finalize_flow_run(self, all_reports: list[Report]) -> Report:
         if not all_reports:
-            empty_report = Report(
+            empty_report = self._failed_report(
                 run_id=self._run_id,
-                status="failed",
-                content=None,
-                data=None,
-                messages=[],
-                tool_calls=[],
-                metrics={},
-                events=self._events,
-                pending_action=None,
-                errors=["No steps executed"],
+                error="No steps executed",
             )
-            self.desk.emit(self._events, self._run_id, "run.failed", self.name, {})
-            self.desk.run_store.update_run(self._run_id, "failed", None, None, None)
-            self.desk.unregister_flow_run(self._run_id)
+            self._emit_run_failed(empty_report)
             return empty_report
 
         if len(all_reports) > 1:
@@ -380,36 +404,43 @@ class Flow:
     async def _run(self, job: Job) -> Report:
         if self.desk.closed:
             raise RuntimeError("Desk is closed")
-        self._run_id = new_id()
-        self._events = []
-        self._usage_totals = {}
-        self._stream = self.desk.stream
-        self.desk.run_store.create_run(self._run_id, job.model_dump(mode="json"))
-        self.desk.register_flow_run(self._run_id, self)
-        self.desk.emit(self._events, self._run_id, "run.started", self.name, {"job_id": job.id})
-        context = WorkflowContext(job=job)
-        all_reports: list[Report] = []
-
-        report = await self._run_steps(self.steps, context, all_reports, job, self._stream)
-        if report is not None:
+        run_ctx = _FlowRunContext(run_id=new_id(), stream=self.desk.stream)
+        token = self._ctx_var.set(run_ctx)
+        try:
+            self.desk.run_store.create_run(run_ctx.run_id, job.model_dump(mode="json"))
+            self.desk.register_flow_run(run_ctx.run_id, self)
+            self.desk.emit(
+                run_ctx.events, run_ctx.run_id, EventType.RUN_STARTED, self.name, {"job_id": job.id}
+            )
+            context = WorkflowContext(job=job)
+            all_reports: list[Report] = []
+            try:
+                report = await self._run_steps(
+                    self.steps, context, all_reports, job, run_ctx.stream
+                )
+                if report is None:
+                    report = self._finalize_flow_run(all_reports)
+            except (asyncio.CancelledError, Exception) as exc:
+                self.desk._record_unexpected_failure(run_ctx.run_id, run_ctx.events, exc)
+                self.desk.unregister_flow_run(run_ctx.run_id)
+                raise
+            await self.desk.event_bus.await_pending(run_id=run_ctx.run_id)
             return report
+        finally:
+            self._ctx_var.reset(token)
 
-        return self._finalize_flow_run(all_reports)
-
-    def _resume_failure(self, state: RunState, error: str) -> Report:
-        report = Report(
+    def _resume_failure(
+        self, state: RunState, error: str, *, persist_failure: bool = True
+    ) -> Report:
+        report = self._failed_report(
             run_id=state.run_id,
-            status="failed",
-            content=None,
-            data=None,
+            error=error,
             messages=state.messages,
             tool_calls=state.tool_calls,
             metrics=state.metrics,
-            events=self._events,
-            pending_action=None,
-            errors=[error],
         )
-        self._emit_run_failed(report)
+        if persist_failure:
+            self._emit_run_failed(report)
         return report
 
     async def _resume(
@@ -418,117 +449,131 @@ class Flow:
         decision_or_input: Any,
         stream: bool | None = None,
     ) -> Report:
-        self._run_id = state.run_id
-        self._events = self.desk.run_store.get_events(state.run_id)
-        payload = state.payload
-        step_index = payload.get("step_index")
-        step_state_payload = payload.get("step_state")
-        if isinstance(step_index, bool) or not isinstance(step_index, int):
-            return self._resume_failure(state, "Invalid flow state")
-        if step_state_payload is None:
-            return self._resume_failure(state, "Invalid flow state")
-        if step_index < 0 or step_index >= len(self.steps):
-            return self._resume_failure(state, "Invalid step index")
-
-        graph = WorkflowGraph(tuple(self.steps))
-        stored_signature = payload.get("flow_signature")
-        if stored_signature is not None and stored_signature != graph.signature:
-            return self._resume_failure(state, "Flow definition does not match stored state")
-        if "continuations" not in payload and not isinstance(self.steps[step_index], Step):
-            return self._resume_failure(
-                state,
-                "Stored flow state does not include composite continuation data",
-            )
+        run_ctx = _FlowRunContext(
+            run_id=state.run_id,
+            events=self.desk.run_store.get_events(state.run_id),
+        )
+        token = self._ctx_var.set(run_ctx)
         try:
-            all_reports = self._restore_outputs(payload.get("outputs"))
-            context = WorkflowContext.restore(state.job, all_reports, payload.get("context"))
-            continuations = restore_continuations(graph, payload.get("continuations", []))
-            step_state = RunState.model_validate(step_state_payload)
-        except (TypeError, ValueError) as exc:
-            return self._resume_failure(state, f"Invalid flow state: {exc}")
+            payload = state.payload
+            step_index = payload.get("step_index")
+            step_state_payload = payload.get("step_state")
+            if isinstance(step_index, bool) or not isinstance(step_index, int):
+                return self._resume_failure(state, "Invalid flow state")
+            if step_state_payload is None:
+                return self._resume_failure(state, "Invalid flow state")
+            if step_index < 0 or step_index >= len(self.steps):
+                return self._resume_failure(state, "Invalid step index")
 
-        self._usage_totals = {}
-        restore_totals(self._usage_totals, payload.get("usage_totals"))
-        self.desk.register_flow_run(self._run_id, self)
-        self.desk.emit(self._events, self._run_id, "run.resumed", self.name, {})
-
-        payload_stream = payload.get("stream")
-        if stream is None:
-            stream_enabled = (
-                payload_stream if isinstance(payload_stream, bool) else self.desk.stream
-            )
-        else:
-            stream_enabled = stream
-        self._stream = stream_enabled
-
-        step_state.payload["stream"] = stream_enabled
-        report, updated_state = await self._resume_runner(
-            step_state,
-            decision_or_input,
-            stream_enabled,
-        )
-        if report.status == "paused":
-            if updated_state is None:
-                failed = Report(
-                    run_id=self._run_id,
-                    status="failed",
-                    content=None,
-                    data=None,
-                    messages=report.messages,
-                    tool_calls=report.tool_calls,
-                    metrics=report.metrics,
-                    events=self._events,
-                    pending_action=None,
-                    errors=["Missing runner state"],
+            graph = WorkflowGraph(tuple(self.steps))
+            stored_signature = payload.get("flow_signature")
+            if stored_signature is not None and stored_signature != graph.signature:
+                return self._resume_failure(
+                    state,
+                    "Flow definition does not match stored state",
+                    persist_failure=False,
                 )
-                self.desk.emit(self._events, self._run_id, "run.failed", self.name, {})
-                self.desk.run_store.update_run(self._run_id, "failed", None, None, None)
-                self.desk.unregister_flow_run(self._run_id)
-                return failed
-            return self._pause_flow(
-                report,
-                updated_state,
-                state.job,
-                step_index,
-                all_reports,
-                stream_enabled,
-                context,
-                continuations,
-            )
-        if report.status == "failed":
-            self._emit_run_failed(report)
-            return report
+            if "continuations" not in payload and not isinstance(self.steps[step_index], Step):
+                return self._resume_failure(
+                    state,
+                    "Stored flow state does not include composite continuation data",
+                )
+            try:
+                all_reports = self._restore_outputs(payload.get("outputs"))
+                context = WorkflowContext.restore(state.job, all_reports, payload.get("context"))
+                continuations = restore_continuations(graph, payload.get("continuations", []))
+                step_state = RunState.model_validate(step_state_payload)
+            except (TypeError, ValueError) as exc:
+                return self._resume_failure(state, f"Invalid flow state: {exc}")
 
-        all_reports.append(report)
-        context.add_output(report)
+            step_state = self.desk._restore_runtime_tools_override(run_ctx.run_id, step_state)
+            restore_totals(run_ctx.usage_totals, payload.get("usage_totals"))
+            self.desk.register_flow_run(run_ctx.run_id, self)
+            self.desk.emit(run_ctx.events, run_ctx.run_id, EventType.RUN_RESUMED, self.name, {})
 
-        while continuations:
-            continuation = continuations.pop(0)
-            continuation_results = await continuation(self, context)
-            continuation_report = await self._execute_step_results(
-                continuation_results,
-                context,
-                all_reports,
-                state.job,
-                stream_enabled,
-                step_index,
-                continuations,
-            )
-            if continuation_report is not None:
-                return continuation_report
+            payload_stream = payload.get("stream")
+            if stream is None:
+                stream_enabled = (
+                    payload_stream if isinstance(payload_stream, bool) else self.desk.stream
+                )
+            else:
+                stream_enabled = stream
+            run_ctx.stream = stream_enabled
 
-        remaining_report = await self._run_steps(
-            self.steps[step_index + 1 :],
-            context,
-            all_reports,
-            state.job,
-            stream_enabled,
-            start_index=step_index + 1,
-        )
-        if remaining_report is not None:
-            return remaining_report
+            step_state.payload["stream"] = stream_enabled
+            result_report: Report | None = None
+            try:
+                report, updated_state = await self._resume_runner(
+                    step_state,
+                    decision_or_input,
+                    stream_enabled,
+                )
+                if report.status == "paused":
+                    if updated_state is None:
+                        failed = self._failed_report(
+                            run_id=run_ctx.run_id,
+                            error="Missing runner state",
+                            messages=report.messages,
+                            tool_calls=report.tool_calls,
+                            metrics=report.metrics,
+                        )
+                        self._emit_run_failed(failed)
+                        result_report = failed
+                    else:
+                        result_report = self._pause_flow(
+                            report,
+                            updated_state,
+                            state.job,
+                            step_index,
+                            all_reports,
+                            stream_enabled,
+                            context,
+                            continuations,
+                        )
+                elif report.status == "failed":
+                    self._emit_run_failed(report)
+                    result_report = report
+                else:
+                    all_reports.append(report)
+                    context.add_output(report)
 
-        return self._finalize_flow_run(all_reports)
+                    while continuations:
+                        continuation = continuations.pop(0)
+                        continuation_results = await continuation(self, context)
+                        continuation_report = await self._execute_step_results(
+                            continuation_results,
+                            context,
+                            all_reports,
+                            state.job,
+                            stream_enabled,
+                            step_index,
+                            continuations,
+                        )
+                        if continuation_report is not None:
+                            result_report = continuation_report
+                            break
+
+                    if result_report is None:
+                        remaining_report = await self._run_steps(
+                            self.steps[step_index + 1 :],
+                            context,
+                            all_reports,
+                            state.job,
+                            stream_enabled,
+                            start_index=step_index + 1,
+                        )
+                        if remaining_report is not None:
+                            result_report = remaining_report
+                        else:
+                            result_report = self._finalize_flow_run(all_reports)
+            except (asyncio.CancelledError, Exception) as exc:
+                self.desk._record_unexpected_failure(run_ctx.run_id, run_ctx.events, exc)
+                self.desk.unregister_flow_run(run_ctx.run_id)
+                raise
+            await self.desk.event_bus.await_pending(run_id=run_ctx.run_id)
+            return result_report
+        finally:
+            self._ctx_var.reset(token)
 
     async def arun(self, job: Job) -> Report:
         return await self._run(job)
@@ -544,33 +589,23 @@ class Flow:
             raise RuntimeError("Desk is closed")
         record = self.desk.run_store.get_run(report.run_id)
         if record is None or record.state is None:
-            failed = Report(
+            return self._failed_report(
                 run_id=report.run_id,
-                status="failed",
-                content=None,
-                data=None,
+                error="No stored state",
                 messages=report.messages,
                 tool_calls=report.tool_calls,
                 metrics=report.metrics,
                 events=report.events,
-                pending_action=None,
-                errors=["No stored state"],
             )
-            return failed
         if record.state.runner_type != "flow":
-            failed = Report(
+            return self._failed_report(
                 run_id=report.run_id,
-                status="failed",
-                content=None,
-                data=None,
+                error="Run is not a flow",
                 messages=report.messages,
                 tool_calls=report.tool_calls,
                 metrics=report.metrics,
                 events=report.events,
-                pending_action=None,
-                errors=["Run is not a flow"],
             )
-            return failed
         return await self._resume(record.state, decision_or_input, stream=stream)
 
     def run(self, job: Job) -> Report:

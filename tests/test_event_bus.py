@@ -225,3 +225,56 @@ async def test_eventbus_aemit_collects_handler_error_and_continues() -> None:
     errors = bus.get_errors()
     assert len(errors) == 1
     assert str(errors[0].handler_error) == "boom"
+
+
+async def test_nested_desk_and_flow_arun_from_async_event_handler_does_not_hang() -> None:
+    from blackgeorge.adapters.base import ModelResponse
+    from blackgeorge.core.job import Job
+    from blackgeorge.desk import Desk
+    from blackgeorge.store.in_memory import InMemoryRunStore
+    from blackgeorge.worker import Worker
+    from blackgeorge.workflow import Step
+    from tests.utils import FakeAdapter
+
+    desk = Desk(
+        model="fake",
+        adapter=FakeAdapter(
+            [
+                ModelResponse(content="outer"),
+                ModelResponse(content="nested-desk"),
+                ModelResponse(content="outer-flow"),
+                ModelResponse(content="nested-flow"),
+            ]
+        ),
+        run_store=InMemoryRunStore(),
+    )
+    nested_worker = Worker(name="Nested", model="fake")
+    outer_worker = Worker(name="Outer", model="fake")
+    nested_results: list[str] = []
+
+    async def on_worker_completed(event: Event) -> None:
+        if event.source != "Outer":
+            return
+        if len(nested_results) == 0:
+            nested = await desk.arun(nested_worker, Job(input="child-desk"))
+            nested_results.append(nested.content or "")
+        else:
+            nested = await desk.flow([Step(nested_worker)]).arun(Job(input="child-flow"))
+            nested_results.append(nested.content or "")
+
+    desk.event_bus.subscribe("worker.completed", on_worker_completed)
+
+    outer_report = await asyncio.wait_for(
+        desk.arun(outer_worker, Job(input="parent-desk")),
+        timeout=2.0,
+    )
+    assert outer_report.status == "completed"
+    assert outer_report.content == "outer"
+
+    flow_report = await asyncio.wait_for(
+        desk.flow([Step(outer_worker)]).arun(Job(input="parent-flow")),
+        timeout=2.0,
+    )
+    assert flow_report.status == "completed"
+    assert flow_report.content == "outer-flow"
+    assert nested_results == ["nested-desk", "nested-flow"]

@@ -113,3 +113,20 @@ def test_desk_rejects_negative_budget() -> None:
             run_store=InMemoryRunStore(),
             max_cost_usd=-0.5,
         )
+
+
+def test_prefixed_model_resolves_base_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "priced-base-model",
+        {"input_cost_per_token": INPUT_RATE, "output_cost_per_token": OUTPUT_RATE},
+    )
+    adapter = ScriptedAdapter([_response("done")])
+    desk = Desk(
+        model="openai/priced-base-model",
+        adapter=adapter,
+        run_store=InMemoryRunStore(),
+    )
+    report = desk.run(Worker(name="W"), Job(input="hi"))
+    assert report.status == "completed"
+    assert report.metrics["cost_usd"] == pytest.approx(TURN_COST)

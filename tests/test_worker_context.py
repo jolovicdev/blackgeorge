@@ -5,7 +5,6 @@ from blackgeorge.core.message import Message
 from blackgeorge.core.tool_call import ToolCall
 from blackgeorge.worker_context import (
     aapply_context_summary,
-    apply_context_summary,
     litellm_model_registered,
     message_summary_text,
 )
@@ -88,7 +87,7 @@ def test_message_summary_text_keeps_multimodal_marker_without_text_blocks() -> N
     assert summary == "user: [multimodal message]"
 
 
-def test_context_summary_does_not_orphan_tool_messages() -> None:
+async def test_context_summary_does_not_orphan_tool_messages() -> None:
     messages = [
         Message(role="user", content="old request"),
         Message(
@@ -106,7 +105,7 @@ def test_context_summary_does_not_orphan_tool_messages() -> None:
         Message(role="user", content="current request"),
     ]
 
-    summarized = apply_context_summary(
+    summarized = await aapply_context_summary(
         adapter=SummaryAdapter(),
         model_name="fake",
         messages=messages,
@@ -126,13 +125,13 @@ def test_context_summary_does_not_orphan_tool_messages() -> None:
             assert message.tool_call_id in seen_tool_call_ids
 
 
-def test_context_summary_returns_false_when_tool_boundary_leaves_empty_head() -> None:
+async def test_context_summary_returns_false_when_tool_boundary_leaves_empty_head() -> None:
     messages = empty_head_boundary_messages()
     original_messages = list(messages)
     metrics: dict[str, Any] = {}
     events: list[tuple[str, str, dict[str, Any]]] = []
 
-    summarized = apply_context_summary(
+    summarized = await aapply_context_summary(
         adapter=SummaryAdapter(),
         model_name="fake",
         messages=messages,
@@ -149,14 +148,14 @@ def test_context_summary_returns_false_when_tool_boundary_leaves_empty_head() ->
     assert events == []
 
 
-def test_context_summary_preserves_short_conversation() -> None:
+async def test_context_summary_preserves_short_conversation() -> None:
     messages = [
         Message(role="user", content="current request"),
         Message(role="assistant", content="current answer"),
     ]
     original_messages = list(messages)
 
-    summarized = apply_context_summary(
+    summarized = await aapply_context_summary(
         adapter=SummaryAdapter(),
         model_name="fake",
         messages=messages,

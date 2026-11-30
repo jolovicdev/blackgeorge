@@ -74,6 +74,8 @@ condition = Condition(
 
 ### Router
 
+`Router` accepts either a sync or an async `selector` callable returning a route key.
+
 ```python
 from blackgeorge.workflow import Router, Step
 

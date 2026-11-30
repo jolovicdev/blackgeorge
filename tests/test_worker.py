@@ -2389,3 +2389,281 @@ def test_streamed_keyed_delta_does_not_steal_anonymous_tool_position() -> None:
     by_name = {call.name: call.arguments for call in report.tool_calls}
     assert by_name.get("tool_a") == {"x": "1"}
     assert by_name.get("tool_b") == {"y": "2"}
+
+
+def test_extract_json_text_handles_single_line_fence_and_trailing_brackets() -> None:
+    from blackgeorge.runner.streaming import extract_json_text
+
+    assert extract_json_text('```{"a": 1}```') == '{"a": 1}'
+    assert extract_json_text('{"a": 1}\nSee [1]') == '{"a": 1}'
+
+
+def test_run_config_with_overrides_keeps_events_list_shared() -> None:
+    from blackgeorge.config import RunConfig
+    from blackgeorge.core.event import Event
+    from blackgeorge.utils import utc_now
+
+    events: list[Event] = []
+
+    def emit(event_type: str, source: str, payload: dict[str, Any]) -> None:
+        events.append(
+            Event(
+                event_id="e1",
+                type=event_type,
+                timestamp=utc_now(),
+                run_id="r2",
+                source=source,
+                payload=payload,
+            )
+        )
+
+    config = RunConfig(adapter=FakeAdapter([]), emit=emit, run_id="r1", events=events)
+    updated = config.with_overrides(run_id="r2")
+    updated.emit("worker.started", "W", {})
+    assert len(updated.events) == 1
+
+
+@pytest.mark.asyncio
+async def test_desk_aresume_records_unexpected_failure_in_store() -> None:
+    @tool(requires_confirmation=True)
+    def risky() -> str:
+        return "ok"
+
+    class FailingOnSecondCallAdapter(FakeAdapter):
+        def __init__(self) -> None:
+            super().__init__(
+                [
+                    ModelResponse(
+                        content=None,
+                        tool_calls=[ToolCall(id="call_1", name="risky", arguments={})],
+                    )
+                ]
+            )
+            self._calls = 0
+
+        async def acomplete(self, **kwargs: Any) -> ModelResponse:
+            self._calls += 1
+            if self._calls == 2:
+                raise RuntimeError("boom on resume")
+            return self._responses[0]
+
+    store = InMemoryRunStore()
+    desk = Desk(model="fake", adapter=FailingOnSecondCallAdapter(), run_store=store)
+    worker = Worker(name="Worker", model="fake", tools=[risky])
+    paused = await desk.arun(worker, Job(input="go"))
+    assert paused.status == "paused"
+
+    with pytest.raises(RuntimeError, match="boom on resume"):
+        await desk.aresume(paused, True)
+
+    record = store.get_run(paused.run_id)
+    assert record is not None
+    assert record.status == "failed"
+    assert record.state is None
+
+
+@pytest.mark.asyncio
+async def test_desk_arun_drains_async_event_handlers_for_worker() -> None:
+    import asyncio
+
+    seen: list[str] = []
+
+    async def on_event(event: Any) -> None:
+        await asyncio.sleep(0.01)
+        seen.append(event.type)
+
+    desk = Desk(
+        model="fake",
+        adapter=FakeAdapter([ModelResponse(content="ok")]),
+        run_store=InMemoryRunStore(),
+    )
+    desk.event_bus.subscribe("*", on_event)
+    report = await desk.arun(Worker(name="W", model="fake"), Job(input="hi"))
+    assert report.status == "completed"
+    assert "run.completed" in seen
+
+
+def test_context_limit_retry_does_not_burn_max_iterations() -> None:
+    class ContextRetryAdapter(BaseModelAdapter):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, **kwargs: Any) -> ModelResponse:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("maximum context length exceeded")
+            if self.calls == 2:
+                return ModelResponse(content="summary")
+            return ModelResponse(content="final answer")
+
+    adapter = ContextRetryAdapter()
+    desk = Desk(
+        model="fake",
+        adapter=adapter,
+        run_store=InMemoryRunStore(),
+        max_iterations=1,
+    )
+    job = Job(
+        input="latest",
+        initial_messages=[
+            Message(role="user", content="m1"),
+            Message(role="assistant", content="m2"),
+            Message(role="user", content="m3"),
+            Message(role="assistant", content="m4"),
+            Message(role="user", content="m5"),
+        ],
+    )
+    report = desk.run(Worker(name="W", model="fake"), job)
+    assert report.status == "completed"
+    assert report.content == "final answer"
+
+
+def test_stream_pydantic_usage_populates_metrics_and_enforces_cost_budget(monkeypatch) -> None:
+    from pydantic import BaseModel as PydanticBaseModel
+
+    class ChunkUsage(PydanticBaseModel):
+        prompt_tokens: int
+        completion_tokens: int
+        total_tokens: int
+
+    class Chunk(PydanticBaseModel):
+        choices: list[dict[str, Any]]
+        usage: ChunkUsage | None = None
+
+    class PydanticStreamAdapter(BaseModelAdapter):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def acomplete(self, **kwargs: Any) -> Any:
+            self.calls += 1
+            if self.calls == 1:
+
+                async def first_stream() -> Any:
+                    yield Chunk(
+                        choices=[
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call-1",
+                                            "function": {"name": "ping", "arguments": "{}"},
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    )
+                    yield Chunk(
+                        choices=[{"delta": {}}],
+                        usage=ChunkUsage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+                    )
+
+                return first_stream()
+
+            async def second_stream() -> Any:
+                yield Chunk(choices=[{"delta": {"content": "should not reach"}}])
+
+            return second_stream()
+
+    @tool()
+    def ping() -> str:
+        return "pong"
+
+    monkeypatch.setattr("blackgeorge.worker_runner.usage_cost", lambda _model, _usage: 0.50)
+
+    desk = Desk(
+        model="fake",
+        adapter=PydanticStreamAdapter(),
+        run_store=InMemoryRunStore(),
+        stream=True,
+        max_cost_usd=0.25,
+    )
+    worker = Worker(name="W", model="fake", tools=[ping])
+    report = desk.run(worker, Job(input="go"))
+
+    assert report.status == "failed"
+    assert any("budget" in err.lower() or "cost" in err.lower() for err in report.errors)
+    assert report.metrics["usage"] == {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+    }
+    assert report.metrics["cost_usd"] == pytest.approx(0.50)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_sync_stream_propagates_cancellation_and_closes_generator() -> None:
+    import asyncio
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+
+    class BlockingSyncStreamAdapter(BaseModelAdapter):
+        def complete(self, **kwargs: Any) -> Any:
+            def gen() -> Any:
+                try:
+                    yield {"choices": [{"delta": {"content": "hi"}}]}
+                    entered.set()
+                    release.wait(timeout=5)
+                    yield {"choices": [{"delta": {"content": " never"}}]}
+                finally:
+                    closed.set()
+
+            return gen()
+
+    store = InMemoryRunStore()
+    desk = Desk(
+        model="fake",
+        adapter=BlockingSyncStreamAdapter(),
+        run_store=store,
+        stream=True,
+    )
+    worker = Worker(name="W", model="fake")
+    task = asyncio.create_task(desk.arun(worker, Job(input="go"), run_id="sync-stream-cancel"))
+    await asyncio.to_thread(entered.wait, 2.0)
+    assert entered.is_set()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    record = store.get_run("sync-stream-cancel")
+    assert record is not None
+    assert record.status == "failed"
+    assert record.output_json == {"error": "Run cancelled", "error_type": "CancelledError"}
+
+    release.set()
+    await asyncio.to_thread(closed.wait, 2.0)
+    assert closed.is_set()
+
+
+def test_handoff_pause_resumes_in_standalone_worker() -> None:
+    responses = [
+        ModelResponse(
+            content=None,
+            tool_calls=[
+                ToolCall(
+                    id="h1",
+                    name="transfer_to_agent",
+                    arguments={"agent_name": "reviewer", "context": "check"},
+                )
+            ],
+            usage={},
+            raw={},
+        ),
+        ModelResponse(content="continued after handoff", tool_calls=[], usage={}, raw={}),
+    ]
+    desk = Desk(model="fake", adapter=FakeAdapter(responses), run_store=InMemoryRunStore())
+    worker = Worker(name="Worker", tools=[transfer_to_agent_tool(["reviewer"])], model="fake")
+
+    paused = desk.run(worker, Job(input="route"))
+    assert paused.status == "paused"
+    assert paused.pending_action is not None
+    assert paused.pending_action.type == "handoff"
+
+    resumed = desk.resume(paused, True)
+    assert resumed.status == "completed"
+    assert resumed.content == "continued after handoff"

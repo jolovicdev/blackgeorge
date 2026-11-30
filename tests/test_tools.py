@@ -279,3 +279,40 @@ async def test_run_coroutine_sync_from_running_loop() -> None:
 
     result = run_coroutine_sync(coro())
     assert result == "ok"
+
+
+@pytest.mark.asyncio
+async def test_external_execution_tool_preserves_input_defaults() -> None:
+    @tool(external_execution=True)
+    def fetch(query: str, limit: int = 10) -> dict[str, object]:
+        return {"query": query, "limit": limit}
+
+    call = ToolCall(id="ext-1", name="fetch", arguments={"query": "cats"})
+    sync_result = execute_tool(fetch, call)
+    async_result = await aexecute_tool(fetch, call)
+
+    assert sync_result.error is None
+    assert sync_result.data == {"query": "cats", "limit": 10}
+    assert async_result.error is None
+    assert async_result.data == {"query": "cats", "limit": 10}
+
+
+def test_tool_schema_preserves_valid_param_types_when_another_hint_is_unresolvable() -> None:
+    def add(a, b, extra=None):
+        return a + b
+
+    add.__annotations__ = {
+        "a": "int",
+        "b": "int",
+        "extra": "MissingType",
+        "return": "MissingReturn",
+    }
+    wrapped = tool()(add)
+
+    coerced = execute_tool(wrapped, ToolCall(id="c1", name="add", arguments={"a": "2", "b": "3"}))
+    assert coerced.error is None
+    assert coerced.data == 5
+
+    invalid = execute_tool(wrapped, ToolCall(id="c2", name="add", arguments={"a": "bad", "b": "3"}))
+    assert invalid.error is not None
+    assert invalid.exception_type == "ToolValidationError"

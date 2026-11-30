@@ -50,13 +50,15 @@ def _chunk_text(
     return chunks
 
 
-def _serialize_value(value: Any) -> str:
+def _serialize_value(value: Any) -> tuple[str, str]:
     if isinstance(value, str):
-        return value
-    return json.dumps(to_json_value(value), ensure_ascii=True, default=str)
+        return value, "str"
+    return json.dumps(to_json_value(value), ensure_ascii=True, default=str), "json"
 
 
-def _deserialize_value(text: str) -> Any:
+def _deserialize_value(text: str, value_type: str | None = None) -> Any:
+    if value_type == "str":
+        return text
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -198,10 +200,14 @@ class VectorMemoryStore(MemoryStore):
         return chunk_size, chunk_overlap
 
     def write(self, key: str, value: Any, scope: MemoryScope) -> None:
-        text = _serialize_value(value)
+        text, value_type = _serialize_value(value)
         chunks = _chunk_text(text, chunk_size=self._chunk_size, overlap=self._chunk_overlap)
         now = utc_now().isoformat()
-        self._delete_by_key(key, scope)
+        existing = self._collection.get(
+            where={"$and": [{"scope": {"$eq": scope}}, {"key": {"$eq": key}}]},  # type: ignore[dict-item]
+            include=[],
+        )
+        existing_ids = set(existing["ids"] or [])
         ids: list[str] = []
         metadatas: Metadatas = []
         for i, _ in enumerate(chunks):
@@ -215,14 +221,18 @@ class VectorMemoryStore(MemoryStore):
                     "total_chunks": len(chunks),
                     "chunk_size": self._chunk_size,
                     "chunk_overlap": self._chunk_overlap,
+                    "value_type": value_type,
                     "created_at": now,
                 }
             )
-        self._collection.add(
+        self._collection.upsert(
             ids=ids,
             documents=chunks,
             metadatas=metadatas,
         )
+        stale_ids = list(existing_ids - set(ids))
+        if stale_ids:
+            self._collection.delete(ids=stale_ids)
 
     def read(self, key: str, scope: MemoryScope) -> Any | None:
         results = self._collection.get(
@@ -250,7 +260,9 @@ class VectorMemoryStore(MemoryStore):
                 if new_len > 0:
                     text_parts.append(doc[-new_len:])
         full_text = "".join(text_parts)
-        return _deserialize_value(full_text)
+        raw_type = chunk_meta.get("value_type")
+        value_type = raw_type if isinstance(raw_type, str) else None
+        return _deserialize_value(full_text, value_type)
 
     def search(
         self,
@@ -262,11 +274,19 @@ class VectorMemoryStore(MemoryStore):
             raise ValueError("top_k must be non-negative")
         if top_k == 0:
             return []
+        scope_rows = self._collection.get(
+            where={"scope": {"$eq": scope}},  # type: ignore[dict-item]
+            include=[],
+        )
+        scope_count = len(scope_rows["ids"] or [])
+        if scope_count == 0:
+            return []
+        fetch_k = min(scope_count, max(top_k * 4, top_k))
         results = self._collection.query(
             query_texts=[query],
             where={"scope": {"$eq": scope}},  # type: ignore[dict-item]
-            n_results=top_k,
-            include=["documents", "metadatas", "distances"],
+            n_results=fetch_k,
+            include=["metadatas"],
         )
         if not results["ids"] or not results["ids"][0]:
             return []
@@ -283,6 +303,8 @@ class VectorMemoryStore(MemoryStore):
             value = self.read(key, scope)
             if value is not None:
                 matches.append((key, value))
+                if len(matches) >= top_k:
+                    break
         return matches
 
     def reset(self, scope: MemoryScope) -> None:

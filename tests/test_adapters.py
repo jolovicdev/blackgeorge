@@ -960,3 +960,154 @@ async def test_litellm_async_stream_closes_resource_after_iteration_error(monkey
 
     assert "llm.failed" in events
     assert close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_litellm_async_stream_cancelled_does_not_emit_completed(monkeypatch) -> None:
+    import asyncio
+
+    adapter = LiteLLMAdapter()
+    events: list[str] = []
+
+    class CancellableAsyncStream:
+        def __aiter__(self) -> "CancellableAsyncStream":
+            return self
+
+        async def __anext__(self) -> dict[str, object]:
+            raise asyncio.CancelledError
+
+        async def aclose(self) -> None:
+            return None
+
+    async def fake_acompletion(**kwargs: object) -> object:
+        return CancellableAsyncStream()
+
+    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
+    adapter.set_callback_context(
+        "run-cancel", lambda event_type, _source, _payload: events.append(event_type)
+    )
+    stream = await adapter.acomplete(
+        model="gpt-5-nano",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=None,
+        tool_choice=None,
+        temperature=None,
+        max_tokens=None,
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in stream:
+            pass
+    await stream.aclose()
+    adapter.clear_callback_context()
+
+    assert "llm.completed" not in events
+    assert "llm.failed" in events
+
+
+def test_litellm_sync_stream_early_close_does_not_emit_completed(monkeypatch) -> None:
+    adapter = LiteLLMAdapter()
+    events: list[str] = []
+
+    def fake_completion(**kwargs: object) -> object:
+        return iter(
+            [
+                {"choices": [{"delta": {"content": "a"}}]},
+                {"choices": [{"delta": {"content": "b"}}]},
+            ]
+        )
+
+    monkeypatch.setattr("litellm.completion", fake_completion)
+    adapter.set_callback_context(
+        "run-early", lambda event_type, _source, _payload: events.append(event_type)
+    )
+    stream = adapter.complete(
+        model="gpt-5-nano",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=None,
+        tool_choice=None,
+        temperature=None,
+        max_tokens=None,
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    iterator = iter(stream)
+    assert next(iterator)["choices"][0]["delta"]["content"] == "a"
+    stream.close()
+    adapter.clear_callback_context()
+
+    assert "llm.completed" not in events
+
+
+def test_structured_complete_does_not_retry_provider_auth_error(monkeypatch) -> None:
+    adapter = LiteLLMAdapter()
+    instructor_calls = 0
+
+    class FakeCompletions:
+        def create_with_completion(self, **kwargs: object) -> tuple[object, object]:
+            nonlocal instructor_calls
+            instructor_calls += 1
+            raise litellm.AuthenticationError(
+                message="invalid api key",
+                llm_provider="openai",
+                model="openai/gpt-5-nano",
+            )
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.chat = type("Chat", (), {"completions": FakeCompletions()})()
+
+    def fake_completion(**kwargs: object) -> dict[str, object]:
+        raise RuntimeError("response_format unsupported")
+
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+    monkeypatch.setattr(instructor_clients, "get", lambda model, async_client: FakeClient())
+
+    with pytest.raises(litellm.AuthenticationError):
+        adapter.structured_complete(
+            model="openai/gpt-5-nano",
+            messages=[{"role": "user", "content": "hi"}],
+            response_schema=AnswerModel,
+            retries=3,
+        )
+
+    assert instructor_calls == 1
+
+
+def test_structured_complete_parses_fenced_json(monkeypatch) -> None:
+    adapter = LiteLLMAdapter()
+
+    def fake_completion(**kwargs: object) -> dict[str, object]:
+        return {
+            "choices": [{"message": {"content": '```json\n{"answer": "wrapped"}\n```'}}],
+            "usage": {},
+        }
+
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+    result = adapter.structured_complete(
+        model="openai/gpt-5-nano",
+        messages=[{"role": "user", "content": "hi"}],
+        response_schema=AnswerModel,
+        retries=0,
+    ).data
+    assert result == AnswerModel(answer="wrapped")
+
+
+def test_callback_scope_restores_outer_context() -> None:
+    from blackgeorge.adapters.litellm_callbacks import callback_context
+
+    adapter = LiteLLMAdapter()
+
+    def outer_emit(*_args: object) -> None:
+        return None
+
+    def inner_emit(*_args: object) -> None:
+        return None
+
+    with adapter.callback_scope("outer", outer_emit):
+        assert callback_context.get() == {"run_id": "outer", "emit": outer_emit}
+        with adapter.callback_scope("inner", inner_emit):
+            assert callback_context.get() == {"run_id": "inner", "emit": inner_emit}
+        assert callback_context.get() == {"run_id": "outer", "emit": outer_emit}
+    assert callback_context.get() is None

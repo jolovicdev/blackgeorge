@@ -11,6 +11,7 @@ from blackgeorge.adapters.litellm import LiteLLMAdapter
 from blackgeorge.async_utils import ensure_not_running_loop
 from blackgeorge.config import RunConfig, validate_execution_limits
 from blackgeorge.core.event import Event
+from blackgeorge.core.event_types import EventType
 from blackgeorge.core.job import Job
 from blackgeorge.core.message import Message
 from blackgeorge.core.report import Report
@@ -149,6 +150,7 @@ class Desk:
 
     def unregister_flow_run(self, run_id: str) -> None:
         self._flow_runs.pop(run_id, None)
+        self._runtime_tools_overrides.pop(run_id, None)
 
     def flow(self, steps: list[Executable], name: str | None = None) -> Flow:
         self._ensure_open()
@@ -209,8 +211,6 @@ class Desk:
         self.run_store.add_event(event)
 
     def _apply_memory(self, worker: Worker, job: Job) -> Job:
-        if self.memory_store is None:
-            return job
         memory_value = self.memory_store.read("context", worker.memory_scope)
         if memory_value is None:
             return job
@@ -245,11 +245,9 @@ class Desk:
             self._write_memory(runner, report)
 
     def _write_memory(self, worker: Worker, report: Report) -> None:
-        if self.memory_store is None:
-            return
         if report.status != "completed":
             return
-        value: Any | None = report.data if report.data is not None else report.content
+        value: Any = report.data if report.data is not None else report.content
         if value is None:
             return
         if isinstance(value, BaseModel):
@@ -288,22 +286,20 @@ class Desk:
         runtime_tools = [item for item in state.job.tools_override if isinstance(item, Tool)]
         if runtime_tools:
             self._runtime_tools_overrides[run_id] = runtime_tools
+        else:
+            self._runtime_tools_overrides.pop(run_id, None)
 
     def _restore_runtime_tools_override(self, run_id: str, state: RunState) -> RunState:
-        runtime_tools = self._runtime_tools_overrides.get(run_id)
+        runtime_tools = self._runtime_tools_overrides.pop(run_id, None)
         if not runtime_tools or state.job.tools_override is None:
             return state
         runtime_by_name = {tool.name: tool for tool in runtime_tools}
         restored_override: list[Any] = []
         for item in state.job.tools_override:
             if isinstance(item, str) and item in runtime_by_name:
-                restored_override.append(runtime_by_name.pop(item))
-            elif isinstance(item, Tool) and item.name in runtime_by_name:
-                runtime_by_name.pop(item.name)
-                restored_override.append(item)
+                restored_override.append(runtime_by_name[item])
             else:
                 restored_override.append(item)
-        restored_override.extend(runtime_by_name.values())
         job = state.job.model_copy(update={"tools_override": restored_override})
         return state.model_copy(update={"job": job})
 
@@ -319,11 +315,11 @@ class Desk:
         if state is not None and report.status == "paused":
             state.payload["stream"] = stream_enabled
             self._remember_runtime_tools_override(run_id, state)
-            self.emit(events, run_id, "run.paused", "desk", {})
+            self.emit(events, run_id, EventType.RUN_PAUSED, "desk", {})
             self.run_store.update_run(run_id, "paused", report.content, None, state)
         elif report.status == "completed":
             self._runtime_tools_overrides.pop(run_id, None)
-            self.emit(events, run_id, "run.completed", "desk", {})
+            self.emit(events, run_id, EventType.RUN_COMPLETED, "desk", {})
             self.run_store.update_run(
                 run_id,
                 "completed",
@@ -334,7 +330,7 @@ class Desk:
             self.record_memory(runner, report)
         else:
             self._runtime_tools_overrides.pop(run_id, None)
-            self.emit(events, run_id, "run.failed", "desk", {"errors": report.errors})
+            self.emit(events, run_id, EventType.RUN_FAILED, "desk", {"errors": report.errors})
             self.run_store.update_run(
                 run_id,
                 "failed",
@@ -360,7 +356,7 @@ class Desk:
         self.emit(
             events,
             report.run_id,
-            "run.failed",
+            EventType.RUN_FAILED,
             "desk",
             {"errors": failed.errors},
         )
@@ -387,7 +383,7 @@ class Desk:
             self.emit(
                 events,
                 run_id,
-                "run.failed",
+                EventType.RUN_FAILED,
                 "desk",
                 {"errors": errors, "error_type": error_type},
             )
@@ -426,10 +422,10 @@ class Desk:
         stream_enabled = self.stream if stream is None else stream
         job = self.prepare_job(runner, job)
         self.run_store.create_run(run_id, job.model_dump(mode="json"))
-        self.emit(events, run_id, "run.started", "desk", {"job_id": job.id})
+        self.emit(events, run_id, EventType.RUN_STARTED, "desk", {"job_id": job.id})
 
         async def drain_handlers() -> None:
-            await self.event_bus.await_pending()
+            await self.event_bus.await_pending(run_id=run_id)
 
         config = self._make_run_config(run_id, events, stream_enabled)
 
@@ -442,14 +438,13 @@ class Desk:
                 report, state = await runner.arun(config, job, drain_async_handlers=drain_handlers)
             else:
                 raise TypeError("Runner must be Worker or Workforce")
-        except asyncio.CancelledError as exc:
-            self._record_unexpected_failure(run_id, events, exc)
-            raise
-        except Exception as exc:
+        except (asyncio.CancelledError, Exception) as exc:
             self._record_unexpected_failure(run_id, events, exc)
             raise
 
-        return self._finalize_run(runner, report, state, run_id, events, stream_enabled)
+        finalized = self._finalize_run(runner, report, state, run_id, events, stream_enabled)
+        await self.event_bus.await_pending(run_id=run_id)
+        return finalized
 
     def resume(
         self,
@@ -471,7 +466,7 @@ class Desk:
         self._ensure_open()
         record = self.run_store.get_run(report.run_id)
         if record is None:
-            failed = Report(
+            return Report(
                 run_id=report.run_id,
                 status="failed",
                 content=None,
@@ -484,43 +479,58 @@ class Desk:
                 pending_action=None,
                 errors=["No stored state"],
             )
-            return failed
         events = self.run_store.get_events(report.run_id)
 
         if record.state is None:
             return self._fail_resume(report, events, "No stored state")
 
-        state = self._restore_runtime_tools_override(report.run_id, record.state)
-        if state.runner_type == "flow":
+        if record.state.runner_type == "flow":
             flow = self._flow_runs.get(report.run_id)
             if flow is None:
                 return self._fail_resume(report, events, "Flow not registered")
             return await flow.aresume(report, decision_or_input, stream=stream)
-        stream_enabled = stream if stream is not None else state.payload.get("stream", self.stream)
 
-        self.emit(events, report.run_id, "run.resumed", "desk", {})
+        state = self._restore_runtime_tools_override(report.run_id, record.state)
+        stored_stream = state.payload.get("stream")
+        stream_enabled = (
+            stream
+            if stream is not None
+            else (stored_stream if isinstance(stored_stream, bool) else self.stream)
+        )
+
+        self.emit(events, report.run_id, EventType.RUN_RESUMED, "desk", {})
 
         config = self._make_run_config(report.run_id, events, stream_enabled)
 
-        worker: Worker | None = None
-        if state.runner_type == "worker":
-            worker = self.get_worker(state.runner_name)
-            if worker is None:
-                return self._fail_resume(report, events, "Worker not registered")
-            updated_report, updated_state = await worker.aresume(config, state, decision_or_input)
-        elif state.runner_type == "workforce":
-            workforce = self.get_workforce(state.runner_name)
-            if workforce is None:
-                return self._fail_resume(report, events, "Workforce not registered")
-            updated_report, updated_state = await workforce.aresume(
-                config, state, decision_or_input
-            )
-        else:
-            return self._fail_resume(report, events, "Unknown runner type")
+        active_runner: Worker | Workforce | None = None
+        try:
+            if state.runner_type == "worker":
+                worker = self.get_worker(state.runner_name)
+                if worker is None:
+                    return self._fail_resume(report, events, "Worker not registered")
+                active_runner = worker
+                updated_report, updated_state = await worker.aresume(
+                    config, state, decision_or_input
+                )
+            elif state.runner_type == "workforce":
+                workforce = self.get_workforce(state.runner_name)
+                if workforce is None:
+                    return self._fail_resume(report, events, "Workforce not registered")
+                active_runner = workforce
+                updated_report, updated_state = await workforce.aresume(
+                    config, state, decision_or_input
+                )
+            else:
+                return self._fail_resume(report, events, "Unknown runner type")
+        except (asyncio.CancelledError, Exception) as exc:
+            self._record_unexpected_failure(report.run_id, events, exc)
+            raise
 
-        return self._finalize_run(
-            worker, updated_report, updated_state, report.run_id, events, stream_enabled
+        finalized = self._finalize_run(
+            active_runner, updated_report, updated_state, report.run_id, events, stream_enabled
         )
+        await self.event_bus.await_pending(run_id=report.run_id)
+        return finalized
 
     def close(self) -> None:
         if self._closed:

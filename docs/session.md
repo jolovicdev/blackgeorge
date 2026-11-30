@@ -190,7 +190,7 @@ async for event in session.astream_run("Count to 10"):
         print(event.payload["token"], end="", flush=True)
 ```
 
-Streaming also works with the `stream` parameter on `run()`/`arun()`:
+Streaming also works with the `stream` parameter on `run()`, `arun()`, `resume()`, and `aresume()`. Pass `stream=True` or `stream=False` to override the desk default, or omit it (`stream=None`) to inherit `desk.stream`:
 
 ```python
 report = session.run("Hello", stream=True)
@@ -294,4 +294,4 @@ messages = session.history()
 job = Job(input="new message", initial_messages=messages)
 ```
 
-This is handled automatically by `session.run()`, but you can use it directly if needed.
+This is handled automatically by `session.run()`. Passing `initial_messages` in `job_kwargs` raises `ValueError`, and opening a session with an empty or whitespace-only `session_id` raises `ValueError`.

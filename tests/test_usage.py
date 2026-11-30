@@ -48,3 +48,33 @@ def test_with_run_metrics_keeps_unrelated_metrics() -> None:
         "cost_usd": 0.3,
         "usage": {"total_tokens": 5},
     }
+
+
+def test_add_token_usage_derives_total_and_ignores_non_finite_or_negative() -> None:
+    target: dict[str, object] = {}
+    add_token_usage(target, {"prompt_tokens": 10, "completion_tokens": 5})
+    assert target == {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    add_token_usage(
+        target,
+        {
+            "prompt_tokens": -3,
+            "completion_tokens": float("nan"),
+            "total_tokens": float("inf"),
+        },
+    )
+    assert target == {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+
+def test_restore_totals_ignores_unknown_and_invalid_values() -> None:
+    totals: dict[str, object] = {}
+    restore_totals(
+        totals,
+        {
+            "cost_usd": 0.2,
+            "total_tokens": 12,
+            "prompt_tokens": -1,
+            "completion_tokens": float("inf"),
+            "unexpected": 99,
+        },
+    )
+    assert totals == {"cost_usd": 0.2, "total_tokens": 12}

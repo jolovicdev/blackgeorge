@@ -6,7 +6,7 @@ from blackgeorge.core.types import PendingActionType
 from blackgeorge.tools.base import Tool
 
 
-def tool_prompt(tool: Tool, action_type: str, tool_call: ToolCall) -> str:
+def tool_prompt(tool: Tool, action_type: PendingActionType, tool_call: ToolCall) -> str:
     if action_type == "handoff":
         return f"Handoff requested to agent: {tool_call.arguments.get('agent_name', 'unknown')}"
     if action_type == "user_input":
@@ -22,7 +22,7 @@ def tool_prompt(tool: Tool, action_type: str, tool_call: ToolCall) -> str:
 
 
 def tool_action_type(tool: Tool) -> PendingActionType | None:
-    if getattr(tool, "requires_handoff", False):
+    if tool.requires_handoff:
         return "handoff"
     if tool.requires_confirmation:
         return "confirmation"

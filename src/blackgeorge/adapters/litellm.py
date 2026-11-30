@@ -1,8 +1,10 @@
 import asyncio
 import atexit
 import json
+import threading
 import warnings
-from collections.abc import AsyncIterator, Callable, Generator, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Generator, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -10,19 +12,24 @@ import litellm
 from pydantic import BaseModel, TypeAdapter
 
 from blackgeorge.adapters.base import BaseModelAdapter, ModelResponse, StructuredResponse
+from blackgeorge.adapters.cost import model_cost_info
 from blackgeorge.adapters.instructor_client import instructor_clients
 from blackgeorge.adapters.litellm_callbacks import (
     callback_context,
     emit_llm_completed,
     emit_llm_failed,
     emit_llm_started,
+    extract_response_usage,
 )
 from blackgeorge.core.tool_arguments import parse_tool_arguments
 from blackgeorge.core.tool_call import ToolCall
 from blackgeorge.core.usage import add_token_usage
+from blackgeorge.runner.streaming import extract_json_text
 from blackgeorge.utils import new_id
+from blackgeorge.worker_context import is_context_limit_error
 
 _litellm_runtime_configured = False
+_litellm_runtime_lock = threading.Lock()
 
 
 def _close_coroutine(coroutine: Any) -> None:
@@ -103,13 +110,16 @@ def _configure_litellm_runtime() -> None:
     global _litellm_runtime_configured
     if _litellm_runtime_configured:
         return
-    litellm.suppress_debug_info = True
-    litellm.disable_streaming_logging = True
-    if hasattr(litellm, "_async_client_cleanup_registered"):
-        litellm._async_client_cleanup_registered = True
-    _patch_logging_worker_enqueue()
-    atexit.register(_safe_litellm_shutdown)
-    _litellm_runtime_configured = True
+    with _litellm_runtime_lock:
+        if _litellm_runtime_configured:
+            return
+        litellm.suppress_debug_info = True
+        litellm.disable_streaming_logging = True
+        if hasattr(litellm, "_async_client_cleanup_registered"):
+            litellm._async_client_cleanup_registered = True
+        _patch_logging_worker_enqueue()
+        atexit.register(_safe_litellm_shutdown)
+        _litellm_runtime_configured = True
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -119,10 +129,7 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
 
 
 def _response_usage(response: Any) -> dict[str, Any]:
-    usage = _get(response, "usage", {}) or {}
-    if isinstance(usage, BaseModel):
-        usage = usage.model_dump(mode="json", warnings=False)
-    return usage if isinstance(usage, dict) else {}
+    return extract_response_usage(response)
 
 
 def _response_content(response: Any) -> str | None:
@@ -164,12 +171,20 @@ def _response_format(response_schema: Any) -> dict[str, Any] | None:
 
 
 def _parse_structured_json(response_schema: Any, content: str) -> Any:
-    if isinstance(response_schema, TypeAdapter):
-        return response_schema.validate_json(content)
-    if isinstance(response_schema, type) and issubclass(response_schema, BaseModel):
-        return response_schema.model_validate_json(content)
-    adapter = TypeAdapter(response_schema)
-    return adapter.validate_json(content)
+    def validate(text: str) -> Any:
+        if isinstance(response_schema, TypeAdapter):
+            return response_schema.validate_json(text)
+        if isinstance(response_schema, type) and issubclass(response_schema, BaseModel):
+            return response_schema.model_validate_json(text)
+        return TypeAdapter(response_schema).validate_json(text)
+
+    try:
+        return validate(content)
+    except Exception:
+        extracted = extract_json_text(content)
+        if extracted != content:
+            return validate(extracted)
+        raise
 
 
 def _structured_retry_prompt(error: Exception) -> str:
@@ -384,6 +399,54 @@ def _json_object_attempt(outcome: Any, response_schema: Any) -> Any | None:
         return None
 
 
+_NON_RETRYABLE_PROVIDER_ERROR_NAMES = (
+    "AuthenticationError",
+    "PermissionDeniedError",
+    "NotFoundError",
+    "ContextWindowExceededError",
+    "RateLimitError",
+    "APIConnectionError",
+    "Timeout",
+    "ServiceUnavailableError",
+    "InternalServerError",
+    "BudgetExceededError",
+)
+
+
+def _non_retryable_provider_types() -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = []
+    for name in _NON_RETRYABLE_PROVIDER_ERROR_NAMES:
+        cls = getattr(litellm, name, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            types.append(cls)
+    return tuple(types)
+
+
+def _is_non_retryable_structured_error(exc: Exception) -> bool:
+    provider_types = _non_retryable_provider_types()
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, provider_types):
+            return True
+        if isinstance(current, Exception) and is_context_limit_error(current):
+            return True
+        failed_attempts = getattr(current, "failed_attempts", None)
+        if isinstance(failed_attempts, list) and failed_attempts:
+            last_exc = getattr(failed_attempts[-1], "exception", None)
+            if isinstance(last_exc, BaseException):
+                stack.append(last_exc)
+        if isinstance(current.__cause__, BaseException):
+            stack.append(current.__cause__)
+        if isinstance(current.__context__, BaseException):
+            stack.append(current.__context__)
+    return False
+
+
 def _structured_pipeline(
     payload: list[dict[str, Any]],
     response_schema: Any,
@@ -416,6 +479,8 @@ def _structured_pipeline(
                 return _parse_completion_response(outcome, response_schema)
             except Exception as exc:
                 outcome = exc
+        elif _is_non_retryable_structured_error(outcome):
+            raise outcome
         if attempts >= retries:
             raise outcome
         payload.append({"role": "user", "content": _structured_retry_prompt(outcome)})
@@ -455,22 +520,11 @@ def _parse_tool_calls(message: Any) -> list[ToolCall]:
 
 
 def _supports_parallel_function_calling(model: str) -> bool:
-    model_cost = getattr(litellm, "model_cost", {})
-    if not isinstance(model_cost, dict):
+    info = model_cost_info(model)
+    if info is None:
         return False
-    candidates = [model]
-    model_parts = model.split("/")
-    if len(model_parts) > 1:
-        for index in range(1, len(model_parts)):
-            candidates.append("/".join(model_parts[index:]))
-    for candidate in candidates:
-        info = model_cost.get(candidate)
-        if not isinstance(info, dict):
-            continue
-        supported = info.get("supports_parallel_function_calling")
-        if isinstance(supported, bool):
-            return supported
-    return False
+    supported = info.get("supports_parallel_function_calling")
+    return supported if isinstance(supported, bool) else False
 
 
 def _parse_response(response: Any) -> ModelResponse:
@@ -556,12 +610,7 @@ def _response_format_fallback_params(
 
 
 def _stream_usage(chunk: Any) -> dict[str, Any] | None:
-    usage = _get(chunk, "usage")
-    if isinstance(usage, dict):
-        return usage
-    if isinstance(usage, BaseModel):
-        return usage.model_dump(mode="json", warnings=False)
-    return None
+    return extract_response_usage(chunk) or None
 
 
 class _StreamEvents:
@@ -576,7 +625,7 @@ class _StreamEvents:
         self._finished = True
         emit_llm_completed(self._model, {"usage": self._usage})
 
-    def _emit_failed(self, exc: Exception) -> None:
+    def _emit_failed(self, exc: BaseException) -> None:
         if self._finished:
             return
         self._finished = True
@@ -596,7 +645,10 @@ class _SyncStreamWithEvents(_StreamEvents):
                 if usage:
                     self._usage = usage
                 yield chunk
-        except Exception as exc:
+        except GeneratorExit:
+            self._finished = True
+            raise
+        except BaseException as exc:
             self._emit_failed(exc)
             raise
         self._emit_completed()
@@ -612,7 +664,7 @@ class _SyncStreamWithEvents(_StreamEvents):
         except Exception as exc:
             self._emit_failed(exc)
             raise
-        self._emit_completed()
+        self._finished = True
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
@@ -636,7 +688,7 @@ class _AsyncStreamWithEvents(_StreamEvents):
         except StopAsyncIteration:
             self._emit_completed()
             raise
-        except Exception as exc:
+        except BaseException as exc:
             self._emit_failed(exc)
             raise
         usage = _stream_usage(chunk)
@@ -659,7 +711,7 @@ class _AsyncStreamWithEvents(_StreamEvents):
         except Exception as exc:
             self._emit_failed(exc)
             raise
-        self._emit_completed()
+        self._finished = True
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
@@ -678,6 +730,16 @@ def _wrap_stream_with_events(model: str, response: Any, *, prefer_async: bool) -
 class LiteLLMAdapter(BaseModelAdapter):
     def __init__(self) -> None:
         _configure_litellm_runtime()
+
+    @contextmanager
+    def callback_scope(
+        self, run_id: str, emit: Callable[[str, str, dict[str, Any]], None]
+    ) -> Iterator[None]:
+        token = callback_context.set({"run_id": run_id, "emit": emit})
+        try:
+            yield
+        finally:
+            callback_context.reset(token)
 
     def set_callback_context(
         self, run_id: str, emit: Callable[[str, str, dict[str, Any]], None]
@@ -703,7 +765,7 @@ class LiteLLMAdapter(BaseModelAdapter):
         extra_body: dict[str, Any] | None = None,
         num_retries: int | None = None,
         response_schema: Any = None,
-    ) -> ModelResponse | list[dict[str, Any]]:
+    ) -> ModelResponse | Iterable[Any]:
         litellm_params = _build_litellm_params(
             model=model,
             messages=messages,
@@ -734,7 +796,7 @@ class LiteLLMAdapter(BaseModelAdapter):
                     response = litellm.completion(**fallback)
             if stream:
                 return cast(
-                    list[dict[str, Any]],
+                    Iterable[Any],
                     _wrap_stream_with_events(model, response, prefer_async=False),
                 )
             emit_llm_completed(model, response)
@@ -759,7 +821,7 @@ class LiteLLMAdapter(BaseModelAdapter):
         extra_body: dict[str, Any] | None = None,
         num_retries: int | None = None,
         response_schema: Any = None,
-    ) -> ModelResponse | Any:
+    ) -> ModelResponse | AsyncIterable[Any] | Iterable[Any]:
         litellm_params = _build_litellm_params(
             model=model,
             messages=messages,
@@ -789,7 +851,10 @@ class LiteLLMAdapter(BaseModelAdapter):
                         raise
                     response = await litellm.acompletion(**fallback)
             if stream:
-                return _wrap_stream_with_events(model, response, prefer_async=True)
+                return cast(
+                    AsyncIterable[Any] | Iterable[Any],
+                    _wrap_stream_with_events(model, response, prefer_async=True),
+                )
             emit_llm_completed(model, response)
             return _parse_response(response)
         except Exception as exc:

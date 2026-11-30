@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 import threading
@@ -32,7 +33,9 @@ def _deserialize_event(payload: str) -> Event:
     return Event.model_validate(json.loads(payload))
 
 
-def _row_to_record(row: Any) -> RunRecord:
+def _row_to_record(
+    row: tuple[str, RunStatus, str | None, str | None, str | None, str | None, str, str],
+) -> RunRecord:
     input_payload = json.loads(row[2]) if row[2] else None
     output_json = json.loads(row[4]) if row[4] else None
     state = _deserialize_state(row[5])
@@ -56,6 +59,11 @@ class SQLiteRunStore(RunStore):
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._closed = False
+        with self._lock:
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            if self._path != ":memory:":
+                with contextlib.suppress(sqlite3.OperationalError):
+                    self._conn.execute("PRAGMA journal_mode = WAL")
         with self._lock, self._conn:
             self._conn.execute(
                 """
@@ -82,6 +90,7 @@ class SQLiteRunStore(RunStore):
                 )
                 """
             )
+        with contextlib.suppress(sqlite3.OperationalError), self._lock, self._conn:
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id)")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp)"

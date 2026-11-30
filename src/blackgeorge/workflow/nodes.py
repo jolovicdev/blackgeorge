@@ -131,7 +131,15 @@ class Parallel:
         self.steps = tuple(steps)
 
     async def execute(self, flow: "Flow", context: WorkflowContext) -> list[StepOutput]:
-        groups = await asyncio.gather(*(step.execute(flow, context) for step in self.steps))
+        tasks = [asyncio.create_task(step.execute(flow, context)) for step in self.steps]
+        try:
+            groups = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return defer_after_pause([output for group in groups for output in group])
 
 
@@ -161,14 +169,17 @@ class AsyncCondition(Condition):
 class Router:
     def __init__(
         self,
-        selector: Callable[[WorkflowContext], str],
+        selector: Callable[[WorkflowContext], str | Awaitable[str]],
         routes: dict[str, list[Executable]],
     ) -> None:
         self.selector = selector
         self.routes = {key: tuple(steps) for key, steps in routes.items()}
 
     async def execute(self, flow: "Flow", context: WorkflowContext) -> list[StepOutput]:
-        return await execute_sequence(flow, context, self.routes.get(self.selector(context), ()))
+        selected = self.selector(context)
+        if isawaitable(selected):
+            selected = await cast(Awaitable[str], selected)
+        return await execute_sequence(flow, context, self.routes.get(selected, ()))
 
 
 class Loop:

@@ -74,17 +74,21 @@ class ScriptedAdapter(BaseModelAdapter):
         num_retries: int | None = None,
         response_schema: Any = None,
     ) -> ModelResponse:
-        self.calls.append(
-            {
-                "kind": "complete",
-                "model": model,
-                "messages": messages,
-                "tools": tools,
-                "stream": stream,
-                "response_schema": response_schema,
-            }
+        return self.complete(
+            model=model,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=stream,
+            stream_options=stream_options,
+            thinking=thinking,
+            drop_params=drop_params,
+            extra_body=extra_body,
+            num_retries=num_retries,
+            response_schema=response_schema,
         )
-        return self._next_response("completion")
 
     def structured_complete(
         self,
@@ -126,14 +130,15 @@ class ScriptedAdapter(BaseModelAdapter):
         extra_body: dict[str, Any] | None = None,
         num_retries: int | None = None,
     ) -> StructuredResponse:
-        self.calls.append(
-            {
-                "kind": "structured",
-                "model": model,
-                "messages": messages,
-                "response_schema": response_schema,
-                "thinking": thinking,
-                "extra_body": extra_body,
-            }
+        return self.structured_complete(
+            model=model,
+            messages=messages,
+            response_schema=response_schema,
+            retries=retries,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            thinking=thinking,
+            drop_params=drop_params,
+            extra_body=extra_body,
+            num_retries=num_retries,
         )
-        return self._structured_value(self._next_response("structured completion"), response_schema)

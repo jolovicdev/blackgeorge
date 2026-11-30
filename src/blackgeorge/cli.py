@@ -57,6 +57,9 @@ def main(argv: list[str] | None = None) -> int:
     sessions_list.add_argument("--limit", type=int, default=None)
 
     args = parser.parse_args(argv)
+    if getattr(args, "limit", None) is not None and args.limit < 0:
+        print("error: --limit must be non-negative", file=sys.stderr)
+        return 1
     if not os.path.exists(args.db):
         print(f"error: no database at {args.db}", file=sys.stderr)
         return 1

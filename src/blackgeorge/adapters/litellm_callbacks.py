@@ -1,33 +1,34 @@
 import contextvars
 import time
 import warnings
-from contextlib import suppress
-from datetime import datetime
 from typing import Any
 
-from litellm.cost_calculator import completion_cost
+from pydantic import BaseModel
 
+from blackgeorge.adapters.cost import calculate_cost
 from blackgeorge.core.event_types import EventType
 
 
-def _compute_latency_ms(
-    start_time: float | datetime | None,
-    end_time: float | datetime | None,
-    fallback_start: float | None = None,
-) -> int:
+def _compute_latency_ms(start_time: float | None, end_time: float) -> int:
     if start_time is None:
-        start_time = fallback_start
-    if end_time is None:
-        end_time = time.time()
-    if start_time is None:
-        start_time = end_time
+        return 0
+    return max(0, int((end_time - start_time) * 1000))
 
-    if isinstance(start_time, datetime):
-        start_time = start_time.timestamp()
-    if isinstance(end_time, datetime):
-        end_time = end_time.timestamp()
 
-    return int((end_time - start_time) * 1000)
+def extract_response_usage(response: Any) -> dict[str, Any]:
+    usage_data = (
+        response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+    )
+    if isinstance(usage_data, dict):
+        return usage_data
+    if isinstance(usage_data, BaseModel):
+        return usage_data.model_dump(mode="json", warnings=False)
+    model_dump = getattr(usage_data, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump(mode="json", warnings=False)
+        if isinstance(dumped, dict):
+            return dumped
+    return {}
 
 
 callback_context: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
@@ -44,7 +45,7 @@ def emit_llm_started(model: str, messages_count: int, tools_count: int) -> None:
         return
     context["start_time"] = time.time()
     emit(
-        "llm.started",
+        EventType.LLM_STARTED,
         "litellm_adapter",
         {
             "model": model,
@@ -62,37 +63,12 @@ def emit_llm_completed(model: str, response: Any) -> None:
     if not emit:
         return
 
-    start_time = context.get("start_time")
-    end_time = time.time()
-    latency_ms = _compute_latency_ms(start_time, end_time, None)
+    latency_ms = _compute_latency_ms(context.get("start_time"), time.time())
+    usage = extract_response_usage(response)
 
-    usage: dict[str, Any] = {}
-    if hasattr(response, "usage"):
-        usage_data = response.usage
-        if isinstance(usage_data, dict):
-            usage = usage_data
-        else:
-            usage = (
-                usage_data.model_dump(mode="json", warnings=False)
-                if hasattr(usage_data, "model_dump")
-                else {}
-            )
-    elif isinstance(response, dict):
-        usage_data = response.get("usage", {}) or {}
-        if isinstance(usage_data, dict):
-            usage = usage_data
-        else:
-            usage = (
-                usage_data.model_dump(mode="json", warnings=False)
-                if hasattr(usage_data, "model_dump")
-                else {}
-            )
-
-    cost: float | None = None
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
-        with suppress(Exception):
-            cost = completion_cost(completion_response=response)
+        cost = calculate_cost(response, model=model, usage=usage)
 
     payload: dict[str, Any] = {
         "model": model,
@@ -108,7 +84,7 @@ def emit_llm_completed(model: str, response: Any) -> None:
     emit(EventType.LLM_COMPLETED, "litellm_adapter", payload)
 
 
-def emit_llm_failed(model: str, exception: Exception | None) -> None:
+def emit_llm_failed(model: str, exception: BaseException | None) -> None:
     context = callback_context.get()
     if not context:
         return
@@ -116,15 +92,12 @@ def emit_llm_failed(model: str, exception: Exception | None) -> None:
     if not emit:
         return
 
-    start_time = context.get("start_time")
-    end_time = time.time()
-    latency_ms = _compute_latency_ms(start_time, end_time, None)
-
+    latency_ms = _compute_latency_ms(context.get("start_time"), time.time())
     error_type = type(exception).__name__ if exception else "UnknownError"
     error_message = str(exception) if exception else "Unknown error"
 
     emit(
-        "llm.failed",
+        EventType.LLM_FAILED,
         "litellm_adapter",
         {
             "model": model,

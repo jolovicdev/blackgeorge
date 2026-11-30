@@ -1,10 +1,10 @@
-import asyncio
 import json
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
+from blackgeorge.core.event_types import EventType
 from blackgeorge.core.job import Job
 from blackgeorge.tools.base import Tool, ToolResult
 from blackgeorge.tools.registry import Toolbelt
@@ -58,6 +58,7 @@ def _child_desk(
         num_retries=desk.num_retries,
         respect_context_window=desk.respect_context_window,
         max_context_messages=desk.max_context_messages,
+        max_cost_usd=desk.max_cost_usd,
         event_bus=desk.event_bus,
         run_store=desk.run_store,
         memory_store=desk.memory_store,
@@ -82,7 +83,7 @@ def _mark_child_run_failed(
     desk.emit(
         events,
         run_id,
-        "run.failed",
+        EventType.RUN_FAILED,
         "desk",
         {"errors": [error]},
     )
@@ -123,7 +124,6 @@ def create_subworker_tool(
     toolbelt = Toolbelt(available_tools or [])
     spawn_count = 0
     active_count = 0
-    budget_lock = asyncio.Lock()
 
     async def spawn_subworker(
         name: str,
@@ -141,7 +141,7 @@ def create_subworker_tool(
         if allowed_model_set is not None and resolved_model not in allowed_model_set:
             return ToolResult(error=f"Model '{resolved_model}' is not allowed for subworkers")
 
-        requested_tools = tools or []
+        requested_tools = list(dict.fromkeys(tools or []))
         if len(requested_tools) > max_tools_per_subworker:
             return ToolResult(
                 error=(
@@ -177,15 +177,12 @@ def create_subworker_tool(
         )
         child_job = Job(input=task)
         child_run_id = new_id()
-        slot_active = False
-
-        async with budget_lock:
-            if spawn_count + active_count >= max_subworkers:
-                return ToolResult(
-                    error=f"Subworker budget exceeded: max_subworkers={max_subworkers}",
-                )
-            active_count += 1
-            slot_active = True
+        if spawn_count + active_count >= max_subworkers:
+            return ToolResult(
+                error=f"Subworker budget exceeded: max_subworkers={max_subworkers}",
+            )
+        active_count += 1
+        slot_active = True
 
         try:
             try:
@@ -224,10 +221,9 @@ def create_subworker_tool(
                 result_data["pending_action_type"] = report.pending_action.type
 
             if report.status == "paused":
-                if report.pending_action is None:
-                    pending_type = "unknown"
-                else:
-                    pending_type = report.pending_action.type
+                pending_type = (
+                    "unknown" if report.pending_action is None else report.pending_action.type
+                )
                 return ToolResult(
                     error=f"Subworker paused and requires {pending_type} follow-up",
                     data=result_data,
@@ -246,15 +242,13 @@ def create_subworker_tool(
                 content = ""
             result = ToolResult(content=content, data=result_data)
 
-            async with budget_lock:
-                active_count -= 1
-                spawn_count += 1
-                slot_active = False
+            active_count -= 1
+            spawn_count += 1
+            slot_active = False
             return result
         finally:
             if slot_active:
-                async with budget_lock:
-                    active_count -= 1
+                active_count -= 1
 
     return Tool(
         name=tool_name,

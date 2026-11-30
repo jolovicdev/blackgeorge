@@ -1,10 +1,11 @@
 import asyncio
+import contextlib
+import os
 import queue
 import threading
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
 from typing import Any, cast
-
-from pydantic import BaseModel, ConfigDict
 
 from blackgeorge.core.event import Event
 from blackgeorge.core.job import Job
@@ -17,9 +18,8 @@ from blackgeorge.utils import new_id
 from blackgeorge.worker import Worker
 
 
-class WorkerSession(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
+@dataclass
+class WorkerSession:
     session_id: str
     worker: Worker
     desk: Desk
@@ -73,20 +73,25 @@ class WorkerSession(BaseModel):
     ) -> "WorkerSession | None":
         if not session_id.strip():
             raise ValueError("session_id must not be empty")
+        os.makedirs(desk.storage_dir, exist_ok=True)
         store = SQLiteSessionStore(desk.db_path)
-        record = store.get_session(session_id)
-        if record is not None and record.worker_name != worker.name:
-            store.close()
-            return None
-        if record is None:
-            if not create:
+        try:
+            record = store.get_session(session_id)
+            if record is not None and record.worker_name != worker.name:
                 store.close()
                 return None
-            store.create_session(
-                session_id=session_id,
-                worker_name=worker.name,
-                metadata=metadata or {},
-            )
+            if record is None:
+                if not create:
+                    store.close()
+                    return None
+                store.create_session(
+                    session_id=session_id,
+                    worker_name=worker.name,
+                    metadata=metadata or {},
+                )
+        except BaseException:
+            store.close()
+            raise
 
         return cls(
             session_id=session_id,
@@ -95,11 +100,13 @@ class WorkerSession(BaseModel):
             store=store,
         )
 
-    def run(self, user_input: Any, *, stream: bool = False, **job_kwargs: Any) -> Report:
+    def run(self, user_input: Any, *, stream: bool | None = None, **job_kwargs: Any) -> Report:
         job = self._build_job(user_input, job_kwargs)
         return self._persist_report(self.desk.run(self.worker, job, stream=stream))
 
-    async def arun(self, user_input: Any, *, stream: bool = False, **job_kwargs: Any) -> Report:
+    async def arun(
+        self, user_input: Any, *, stream: bool | None = None, **job_kwargs: Any
+    ) -> Report:
         job = self._build_job(user_input, job_kwargs)
         return self._persist_report(await self.desk.arun(self.worker, job, stream=stream))
 
@@ -176,19 +183,23 @@ class WorkerSession(BaseModel):
         job = self._build_job(user_input, job_kwargs)
         run_id = new_id()
         stream_done = object()
+        loop = asyncio.get_running_loop()
         events: asyncio.Queue[Event | object] = asyncio.Queue()
         completed = False
 
         def handler(event: Event) -> None:
             if event.run_id == run_id:
-                events.put_nowait(event)
+                loop.call_soon_threadsafe(events.put_nowait, event)
 
         self.desk.event_bus.subscribe("*", handler)
         run_task: asyncio.Task[Report] = asyncio.create_task(
             self.desk.arun(self.worker, job, stream=True, run_id=run_id)
         )
-        run_task.add_done_callback(lambda _task: events.put_nowait(stream_done))
+        run_task.add_done_callback(
+            lambda _task: loop.call_soon_threadsafe(events.put_nowait, stream_done)
+        )
 
+        cancelled = False
         try:
             while True:
                 item = await events.get()
@@ -196,10 +207,19 @@ class WorkerSession(BaseModel):
                     completed = True
                     break
                 yield cast(Event, item)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             self.desk.event_bus.unsubscribe("*", handler)
             if not run_task.done():
-                await run_task
+                if cancelled:
+                    run_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await run_task
+                else:
+                    with contextlib.suppress(Exception):
+                        await run_task
             if run_task.done() and not run_task.cancelled() and run_task.exception() is None:
                 self._persist_report(run_task.result())
 
@@ -223,10 +243,12 @@ class WorkerSession(BaseModel):
     def __enter__(self) -> "WorkerSession":
         return self
 
-    def __exit__(self, *_args: Any) -> None:
+    def __exit__(self, *_args: object) -> None:
         self.close()
 
     def _build_job(self, user_input: Any, job_kwargs: dict[str, Any]) -> Job:
+        if "initial_messages" in job_kwargs:
+            raise ValueError("initial_messages is managed by WorkerSession and cannot be passed")
         messages = self.store.get_messages(self.session_id)
         return Job(
             input=user_input,

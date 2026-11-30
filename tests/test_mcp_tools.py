@@ -220,3 +220,58 @@ def test_converted_tool_has_input_model(mock_mcp_tools: list[mcp_types.Tool]) ->
     validated = tool.input_model(a=1, b=2)
     assert validated.a == 1
     assert validated.b == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_omits_unset_optional_arguments() -> None:
+    from blackgeorge.core.tool_call import ToolCall
+    from blackgeorge.tools.execution import aexecute_tool
+
+    provider = MCPToolProvider()
+    mock_session = AsyncMock()
+    mock_session.call_tool = AsyncMock(
+        return_value=mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="ok")],
+            isError=False,
+        )
+    )
+    provider._session = mock_session
+
+    mcp_tool = mcp_types.Tool(
+        name="search",
+        description="Search docs",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "cursor": {"type": "string"},
+            },
+            "required": ["query"],
+        },
+    )
+    tool = provider._convert_mcp_tool(mcp_tool)
+    result = await aexecute_tool(
+        tool, ToolCall(id="c1", name="search", arguments={"query": "hello"})
+    )
+
+    assert result.error is None
+    mock_session.call_tool.assert_awaited_once_with("search", arguments={"query": "hello"})
+
+
+@pytest.mark.asyncio
+async def test_mcp_connect_does_not_exit_unentered_context_manager() -> None:
+    exited = False
+
+    class FailingContextManager:
+        async def __aenter__(self) -> tuple[object, object]:
+            raise RuntimeError("connect failed")
+
+        async def __aexit__(self, *_args: object) -> None:
+            nonlocal exited
+            exited = True
+
+    provider = MCPToolProvider()
+    with pytest.raises(RuntimeError, match="connect failed"):
+        await provider._connect(FailingContextManager())
+
+    assert exited is False

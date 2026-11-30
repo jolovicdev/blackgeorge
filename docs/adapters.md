@@ -10,6 +10,7 @@ Adapters define how Blackgeorge talks to a model provider.
 - acomplete(...): async completion
 - structured_complete(...): structured output completion
 - astructured_complete(...): async structured output completion
+- callback_scope(run_id, emit): context manager that binds per-run event emission around model calls (delegates to optional `set_callback_context` / `clear_callback_context` hooks on custom adapters)
 
 Both methods accept OpenAI-style message payloads and optional tool schemas.
 Blackgeorge uses the async adapter methods internally for both sync and async runs, so custom

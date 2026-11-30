@@ -1,5 +1,5 @@
 import contextlib
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from jsonschema.validators import validator_for
 from mcp import types as mcp_types
@@ -11,6 +11,10 @@ from pydantic import BaseModel, ConfigDict, create_model, model_validator
 
 from blackgeorge.async_utils import run_coroutine_sync
 from blackgeorge.tools.base import Tool, ToolResult
+
+
+class _MCPInputModel(BaseModel):
+    _exclude_unset: ClassVar[bool] = True
 
 
 def _json_schema_to_pydantic_field(
@@ -80,6 +84,7 @@ def _build_input_model_from_schema(
     }
     return create_model(
         model_name,
+        __base__=_MCPInputModel,
         __config__=ConfigDict(extra="allow"),
         __validators__=validators,
         **fields,
@@ -118,13 +123,15 @@ class MCPToolProvider:
 
     async def _connect(self, context_manager: Any) -> None:
         await self.close()
-        self._context_manager = context_manager
         try:
             streams = await context_manager.__aenter__()
+            self._context_manager = context_manager
             read_stream, write_stream = streams[0], streams[1]
-            self._session_context = ClientSession(read_stream, write_stream)
-            self._session = await self._session_context.__aenter__()
-            await self._session.initialize()  # type: ignore[misc]
+            session_context = ClientSession(read_stream, write_stream)
+            session = await session_context.__aenter__()
+            self._session_context = session_context
+            self._session = session
+            await session.initialize()
             await self._discover_tools()
         except BaseException:
             with contextlib.suppress(Exception):
@@ -155,8 +162,7 @@ class MCPToolProvider:
             self._tools.append(tool)
 
     def _convert_mcp_tool(self, mcp_tool: mcp_types.Tool) -> Tool:
-        schema = mcp_tool.inputSchema or {}
-        parameters = schema if isinstance(schema, dict) else {}
+        parameters = mcp_tool.inputSchema or {}
         input_model = _build_input_model_from_schema(mcp_tool.name, parameters)
 
         async def call_mcp_tool(**kwargs: Any) -> ToolResult:
@@ -189,9 +195,16 @@ class MCPToolProvider:
                 elif isinstance(item, mcp_types.ImageContent):
                     content_parts.append(f"[Image: {item.mimeType}]")
                 elif isinstance(item, mcp_types.EmbeddedResource):
-                    content_parts.append("[Embedded Resource]")
+                    resource_text = getattr(item.resource, "text", None)
+                    if isinstance(resource_text, str) and resource_text:
+                        content_parts.append(resource_text)
+                    else:
+                        uri = getattr(item.resource, "uri", None)
+                        content_parts.append(
+                            f"[Embedded Resource: {uri}]" if uri else "[Embedded Resource]"
+                        )
             content = "\n".join(content_parts) if content_parts else None
-            data = result.structuredContent if hasattr(result, "structuredContent") else None
+            data = getattr(result, "structuredContent", None)
             if getattr(result, "isError", False) is True:
                 return ToolResult(
                     content=content,

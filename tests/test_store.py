@@ -280,3 +280,44 @@ def test_list_runs_rejects_negative_pagination(tmp_path: Path, store_kind: str) 
     with pytest.raises(ValueError, match="offset must be non-negative"):
         store.list_runs(offset=-1)
     store.close()
+
+
+def test_sqlite_stores_open_readonly_database(tmp_path: Path) -> None:
+    import os
+
+    from blackgeorge.core.message import Message
+    from blackgeorge.store.sqlite_session_store import SQLiteSessionStore
+
+    db_path = tmp_path / "readonly.db"
+    run_store = SQLiteRunStore(str(db_path))
+    run_store.create_run("ro-run", {"input": "hi"})
+    run_store.close()
+
+    session_store = SQLiteSessionStore(str(db_path))
+    session_store.create_session("ro-session", "worker")
+    session_store.add_messages("ro-session", [Message(role="user", content="hello")])
+    session_store.close()
+
+    memory_store = SQLiteMemoryStore(str(db_path))
+    memory_store.write("greeting", "hello", "desk")
+    memory_store.close()
+
+    os.chmod(db_path, 0o444)
+    try:
+        from blackgeorge.cli import main as cli_main
+
+        ro_runs = SQLiteRunStore(str(db_path))
+        ro_sessions = SQLiteSessionStore(str(db_path))
+        ro_memory = SQLiteMemoryStore(str(db_path))
+        try:
+            assert [r.run_id for r in ro_runs.list_runs()] == ["ro-run"]
+            assert ro_sessions.get_session("ro-session") is not None
+            assert [m.content for m in ro_sessions.get_messages("ro-session")] == ["hello"]
+            assert ro_memory.read("greeting", "desk") == "hello"
+            assert cli_main(["--db", str(db_path), "runs", "list"]) == 0
+        finally:
+            ro_runs.close()
+            ro_sessions.close()
+            ro_memory.close()
+    finally:
+        os.chmod(db_path, 0o644)

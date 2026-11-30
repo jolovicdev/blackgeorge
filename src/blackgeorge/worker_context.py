@@ -1,12 +1,16 @@
 import asyncio
 import json
-from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from blackgeorge.adapters.base import BaseModelAdapter, ModelResponse
+from blackgeorge.adapters.cost import model_cost_info, usage_cost
 from blackgeorge.core.event_types import EventType
 from blackgeorge.core.message import Message
+from blackgeorge.core.usage import record_turn
 from blackgeorge.exceptions import ContextLimitError
+
+if TYPE_CHECKING:
+    from blackgeorge.config import EventEmitter
 
 CONTEXT_LIMIT_ERRORS = (
     "expected a string with maximum length",
@@ -42,20 +46,7 @@ def is_context_limit_error(error: Exception) -> bool:
 
 
 def litellm_model_registered(model_name: str) -> bool:
-    try:
-        import litellm
-
-        model_cost = getattr(litellm, "model_cost", {})
-        if not isinstance(model_cost, dict):
-            return False
-        candidates = [model_name]
-        model_parts = model_name.split("/")
-        if len(model_parts) > 1:
-            for index in range(1, len(model_parts)):
-                candidates.append("/".join(model_parts[index:]))
-        return any(candidate in model_cost for candidate in candidates)
-    except Exception:
-        return False
+    return model_cost_info(model_name) is not None
 
 
 def token_count(model_name: str, text: str) -> int:
@@ -81,7 +72,7 @@ def chunk_text(model_name: str, text: str, target_tokens: int) -> list[str]:
     total_tokens = token_count(model_name, text)
     if total_tokens <= target_tokens:
         return [text]
-    chunk_size = max(200, target_tokens * 4)
+    chunk_size = max(200, int(len(text) * (target_tokens / total_tokens)))
     return [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
 
 
@@ -117,99 +108,62 @@ def message_summary_text(message: Message) -> str:
     return f"{message.role}: " + " ".join(parts)
 
 
-def _do_summarize_chunk(response: ModelResponse | Any) -> str:
-    if isinstance(response, ModelResponse):
-        return response.content or ""
-    return ""
-
-
-def summarize_chunk(
-    adapter: BaseModelAdapter,
-    model_name: str,
-    chunk: str,
-    temperature: float | None,
-) -> str:
-    return _do_summarize_chunk(
-        adapter.complete(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
-                {"role": "user", "content": SUMMARY_INSTRUCTION.format(content=chunk)},
-            ],
-            tools=None,
-            tool_choice=None,
-            temperature=temperature,
-            max_tokens=SUMMARY_MAX_OUTPUT_TOKENS,
-            stream=False,
-            stream_options=None,
-        )
-    )
-
-
 async def asummarize_chunk(
     adapter: BaseModelAdapter,
     model_name: str,
     chunk: str,
     temperature: float | None,
+    *,
+    run_id: str | None = None,
+    emit: "EventEmitter | None" = None,
+    metrics: dict[str, Any] | None = None,
+    usage_totals: dict[str, Any] | None = None,
+    num_retries: int | None = None,
+    drop_params: bool | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> str:
-    try:
-        response = await adapter.acomplete(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
-                {"role": "user", "content": SUMMARY_INSTRUCTION.format(content=chunk)},
-            ],
-            tools=None,
-            tool_choice=None,
-            temperature=temperature,
-            max_tokens=SUMMARY_MAX_OUTPUT_TOKENS,
-            stream=False,
-            stream_options=None,
-        )
-    except NotImplementedError:
-        return await asyncio.to_thread(
-            summarize_chunk,
-            adapter,
-            model_name,
-            chunk,
-            temperature,
-        )
-    return _do_summarize_chunk(response)
+    kwargs: dict[str, Any] = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
+            {"role": "user", "content": SUMMARY_INSTRUCTION.format(content=chunk)},
+        ],
+        "tools": None,
+        "tool_choice": None,
+        "temperature": temperature,
+        "max_tokens": SUMMARY_MAX_OUTPUT_TOKENS,
+        "stream": False,
+        "stream_options": None,
+    }
+    if num_retries is not None:
+        kwargs["num_retries"] = num_retries
+    if drop_params is not None:
+        kwargs["drop_params"] = drop_params
+    if extra_body is not None:
+        kwargs["extra_body"] = extra_body
 
-
-def summarize_messages(
-    adapter: BaseModelAdapter,
-    model_name: str,
-    messages: list[Message],
-    temperature: float | None,
-) -> str | None:
-    lines = [message_summary_text(message) for message in messages]
-    lines = [line for line in lines if line]
-    if not lines:
-        return ""
-    text = "\n".join(lines)
-    target_tokens = SUMMARY_CHUNK_TOKENS
-    attempts = 0
-    while attempts < SUMMARY_ATTEMPT_LIMIT:
+    async def invoke() -> Any:
         try:
-            chunks = chunk_text(model_name, text, target_tokens)
-            summaries: list[str] = []
-            for chunk in chunks:
-                summary = summarize_chunk(adapter, model_name, chunk, temperature)
-                if summary:
-                    summaries.append(summary)
-            if not summaries:
-                return None
-            merged = "\n".join(summaries)
-            if len(summaries) > 1:
-                merged = summarize_chunk(adapter, model_name, merged, temperature) or merged
-            return merged
-        except Exception as exc:
-            if not is_context_limit_error(exc):
-                raise
-            attempts += 1
-            target_tokens = max(200, target_tokens // 2)
-    return None
+            return await adapter.acomplete(**kwargs)
+        except NotImplementedError:
+            return await asyncio.to_thread(adapter.complete, **kwargs)
+
+    if run_id is not None and emit is not None:
+        with adapter.callback_scope(run_id, emit):
+            response = await invoke()
+    else:
+        response = await invoke()
+
+    if isinstance(response, ModelResponse):
+        if response.usage and metrics is not None and usage_totals is not None:
+            record_turn(
+                metrics,
+                usage_totals,
+                response.usage,
+                usage_cost(model_name, response.usage),
+            )
+        return response.content or ""
+    return ""
 
 
 def _summary_split(
@@ -260,6 +214,14 @@ async def asummarize_messages(
     model_name: str,
     messages: list[Message],
     temperature: float | None,
+    *,
+    run_id: str | None = None,
+    emit: "EventEmitter | None" = None,
+    metrics: dict[str, Any] | None = None,
+    usage_totals: dict[str, Any] | None = None,
+    num_retries: int | None = None,
+    drop_params: bool | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> str | None:
     lines = [message_summary_text(message) for message in messages]
     lines = [line for line in lines if line]
@@ -273,14 +235,38 @@ async def asummarize_messages(
             chunks = chunk_text(model_name, text, target_tokens)
             summaries: list[str] = []
             for chunk in chunks:
-                summary = await asummarize_chunk(adapter, model_name, chunk, temperature)
+                summary = await asummarize_chunk(
+                    adapter,
+                    model_name,
+                    chunk,
+                    temperature,
+                    run_id=run_id,
+                    emit=emit,
+                    metrics=metrics,
+                    usage_totals=usage_totals,
+                    num_retries=num_retries,
+                    drop_params=drop_params,
+                    extra_body=extra_body,
+                )
                 if summary:
                     summaries.append(summary)
             if not summaries:
                 return None
             merged = "\n".join(summaries)
             if len(summaries) > 1:
-                combined = await asummarize_chunk(adapter, model_name, merged, temperature)
+                combined = await asummarize_chunk(
+                    adapter,
+                    model_name,
+                    merged,
+                    temperature,
+                    run_id=run_id,
+                    emit=emit,
+                    metrics=metrics,
+                    usage_totals=usage_totals,
+                    num_retries=num_retries,
+                    drop_params=drop_params,
+                    extra_body=extra_body,
+                )
                 merged = combined or merged
             return merged
         except Exception as exc:
@@ -300,7 +286,7 @@ def _commit_context_summary(
     tail: list[Message],
     summary: str,
     metrics: dict[str, Any],
-    emit: Callable[[str, str, dict[str, Any]], None],
+    emit: "EventEmitter",
     worker_name: str,
     model_registered: bool,
 ) -> bool:
@@ -328,42 +314,6 @@ def _commit_context_summary(
     return True
 
 
-def apply_context_summary(
-    *,
-    adapter: BaseModelAdapter,
-    model_name: str,
-    messages: list[Message],
-    temperature: float | None,
-    metrics: dict[str, Any],
-    emit: Callable[[str, str, dict[str, Any]], None],
-    worker_name: str,
-    model_registered: bool,
-    preserve_recent: bool = True,
-    message_limit: int | None = None,
-) -> bool:
-    system_messages, head, tail = _summary_split(messages, preserve_recent, message_limit)
-    if not head:
-        return False
-    try:
-        summary = summarize_messages(adapter, model_name, head, temperature)
-    except Exception:
-        return False
-    if summary is None:
-        return False
-    return _commit_context_summary(
-        model_name=model_name,
-        messages=messages,
-        system_messages=system_messages,
-        head=head,
-        tail=tail,
-        summary=summary,
-        metrics=metrics,
-        emit=emit,
-        worker_name=worker_name,
-        model_registered=model_registered,
-    )
-
-
 async def aapply_context_summary(
     *,
     adapter: BaseModelAdapter,
@@ -371,17 +321,34 @@ async def aapply_context_summary(
     messages: list[Message],
     temperature: float | None,
     metrics: dict[str, Any],
-    emit: Callable[[str, str, dict[str, Any]], None],
+    emit: "EventEmitter",
     worker_name: str,
     model_registered: bool,
     preserve_recent: bool = True,
     message_limit: int | None = None,
+    run_id: str | None = None,
+    usage_totals: dict[str, Any] | None = None,
+    num_retries: int | None = None,
+    drop_params: bool | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> bool:
     system_messages, head, tail = _summary_split(messages, preserve_recent, message_limit)
     if not head:
         return False
     try:
-        summary = await asummarize_messages(adapter, model_name, head, temperature)
+        summary = await asummarize_messages(
+            adapter,
+            model_name,
+            head,
+            temperature,
+            run_id=run_id,
+            emit=emit,
+            metrics=metrics,
+            usage_totals=usage_totals,
+            num_retries=num_retries,
+            drop_params=drop_params,
+            extra_body=extra_body,
+        )
     except Exception:
         return False
     if summary is None:

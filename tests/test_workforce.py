@@ -1113,3 +1113,141 @@ def test_workforce_swarm_handoff_chain_respects_run_budget() -> None:
 
     assert report.status == "failed"
     assert any("max handoff transitions exceeded" in error.lower() for error in report.errors)
+    assert len(report.tool_calls) == 4
+
+
+def test_swarm_handoff_preserves_final_worker_messages_without_duplicates() -> None:
+    responses = [
+        ModelResponse(
+            content=None,
+            tool_calls=[
+                ToolCall(
+                    id="h1",
+                    name="transfer_to_agent",
+                    arguments={"agent_name": "B", "context": "finish"},
+                )
+            ],
+            usage={},
+            raw={},
+        ),
+        ModelResponse(content="final from B", tool_calls=[], usage={}, raw={}),
+    ]
+    desk = Desk(model="fake", adapter=FakeAdapter(responses), run_store=InMemoryRunStore())
+    worker_a = Worker(name="A", model="fake", tools=[transfer_to_agent_tool(["B"])])
+    worker_b = Worker(name="B", model="fake")
+    workforce = Workforce([worker_a, worker_b], mode="swarm", name="team")
+
+    report = desk.run(workforce, Job(input="start"))
+
+    assert report.status == "completed"
+    assistant_contents = [m.content for m in report.messages if m.role == "assistant"]
+    assert "final from B" in assistant_contents
+    assert len(report.messages) == len(
+        {(m.role, str(m.content), m.tool_call_id) for m in report.messages}
+    )
+
+
+def test_swarm_handoff_preserves_repeated_messages() -> None:
+    responses = [
+        ModelResponse(
+            content="same",
+            tool_calls=[
+                ToolCall(
+                    id="h1",
+                    name="transfer_to_agent",
+                    arguments={"agent_name": "B", "context": "start"},
+                )
+            ],
+            usage={},
+            raw={},
+        ),
+        ModelResponse(content="same", tool_calls=[], usage={}, raw={}),
+    ]
+    desk = Desk(model="fake", adapter=FakeAdapter(responses), run_store=InMemoryRunStore())
+    worker_a = Worker(name="A", model="fake", tools=[transfer_to_agent_tool(["B"])])
+    worker_b = Worker(name="B", model="fake")
+    workforce = Workforce([worker_a, worker_b], mode="swarm", name="team")
+
+    report = desk.run(workforce, Job(input="start"))
+
+    assert report.status == "completed"
+    assert report.content == "same"
+    user_contents = [m.content for m in report.messages if m.role == "user"]
+    assistant_contents = [m.content for m in report.messages if m.role == "assistant"]
+    assert user_contents == ["start", "start"]
+    assert assistant_contents == ["same", "same"]
+
+
+def test_collaborate_resume_preserves_tool_object_overrides_for_remaining_workers() -> None:
+    @tool(requires_confirmation=True)
+    def risky(label: str) -> str:
+        return f"ran:{label}"
+
+    seen_tools: list[list[str]] = []
+
+    class RecordingAdapter(BaseModelAdapter):
+        def __init__(self) -> None:
+            self.responses = iter(
+                [
+                    ModelResponse(
+                        content=None,
+                        tool_calls=[ToolCall(id="a1", name="risky", arguments={"label": "A"})],
+                    ),
+                    ModelResponse(content="A done"),
+                    ModelResponse(
+                        content=None,
+                        tool_calls=[ToolCall(id="b1", name="risky", arguments={"label": "B"})],
+                    ),
+                    ModelResponse(content="B done"),
+                ]
+            )
+
+        async def acomplete(self, **kwargs: Any) -> ModelResponse:
+            tools_param = kwargs.get("tools") or []
+            seen_tools.append([item["function"]["name"] for item in tools_param])
+            return next(self.responses)
+
+    desk = Desk(model="fake", adapter=RecordingAdapter(), run_store=InMemoryRunStore())
+    worker_a = Worker(name="A", model="fake")
+    worker_b = Worker(name="B", model="fake")
+    workforce = Workforce([worker_a, worker_b], mode="collaborate", name="collab")
+
+    paused_a = desk.run(workforce, Job(input="go", tools_override=[risky]))
+    assert paused_a.status == "paused"
+    paused_b = desk.resume(paused_a, True)
+    assert paused_b.status == "paused"
+    completed = desk.resume(paused_b, True)
+
+    assert completed.status == "completed"
+    assert seen_tools == [["risky"], ["risky"], ["risky"], ["risky"]]
+
+
+def test_handoff_pause_resumes_in_collaborate_workforce() -> None:
+    responses = [
+        ModelResponse(
+            content=None,
+            tool_calls=[
+                ToolCall(
+                    id="h1",
+                    name="transfer_to_agent",
+                    arguments={"agent_name": "B", "context": "help"},
+                )
+            ],
+        ),
+        ModelResponse(content="A finished"),
+        ModelResponse(content="B finished"),
+    ]
+    desk = Desk(model="fake", adapter=FakeAdapter(responses), run_store=InMemoryRunStore())
+    worker_a = Worker(name="A", model="fake", tools=[transfer_to_agent_tool(["B"])])
+    worker_b = Worker(name="B", model="fake")
+    workforce = Workforce([worker_a, worker_b], mode="collaborate", name="collab")
+
+    paused = desk.run(workforce, Job(input="go"))
+    assert paused.status == "paused"
+    assert paused.pending_action is not None
+    assert paused.pending_action.type == "handoff"
+
+    resumed = desk.resume(paused, True)
+    assert resumed.status == "completed"
+    assert "A finished" in (resumed.content or "")
+    assert "B finished" in (resumed.content or "")

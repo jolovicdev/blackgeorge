@@ -37,8 +37,6 @@ from blackgeorge.worker_tools import (
 if TYPE_CHECKING:
     from blackgeorge.config import RunConfig
 
-EventEmitter = Callable[[str, str, dict[str, Any]], None]
-
 
 def build_report(
     run_id: str,
@@ -151,47 +149,22 @@ async def aresolve_context_retry(
     model_registered: bool,
     context_summaries: int,
     apply_summary: Callable[[], Awaitable[bool]],
-) -> "ContextDecision":
+) -> Report | None:
     if not config.respect_context_window:
-        return ContextDecision(
-            False,
-            fail_report(
-                config=config,
-                worker_name=worker_name,
-                message=context_error_message(model_registered, False),
-                messages=messages,
-                tool_calls=tool_calls,
-                metrics=metrics,
-                errors=errors,
-            ),
-        )
-    if context_summaries >= SUMMARY_ATTEMPT_LIMIT:
-        return ContextDecision(
-            False,
-            fail_report(
-                config=config,
-                worker_name=worker_name,
-                message=context_error_message(model_registered, True),
-                messages=messages,
-                tool_calls=tool_calls,
-                metrics=metrics,
-                errors=errors,
-            ),
-        )
-    if not await apply_summary():
-        return ContextDecision(
-            False,
-            fail_report(
-                config=config,
-                worker_name=worker_name,
-                message=context_error_message(model_registered, True),
-                messages=messages,
-                tool_calls=tool_calls,
-                metrics=metrics,
-                errors=errors,
-            ),
-        )
-    return ContextDecision(True, None)
+        message = context_error_message(model_registered, False)
+    elif context_summaries >= SUMMARY_ATTEMPT_LIMIT or not await apply_summary():
+        message = context_error_message(model_registered, True)
+    else:
+        return None
+    return fail_report(
+        config=config,
+        worker_name=worker_name,
+        message=message,
+        messages=messages,
+        tool_calls=tool_calls,
+        metrics=metrics,
+        errors=errors,
+    )
 
 
 def _tool_result_preview(result: ToolResult, limit: int) -> tuple[str | None, bool]:
@@ -296,10 +269,21 @@ class ToolPlan:
     max_tool_calls_exceeded: bool
 
 
-@dataclass(frozen=True)
-class ContextDecision:
-    retry: bool
-    report: Report | None
+def record_tool_result(
+    config: "RunConfig",
+    call: ToolCall,
+    result: ToolResult,
+    messages: list[Message],
+    tool_calls: list[ToolCall],
+) -> None:
+    if result.error:
+        config.emit(
+            EventType.TOOL_FAILED, call.name, {"tool_call_id": call.id, "error": result.error}
+        )
+    else:
+        config.emit(EventType.TOOL_COMPLETED, call.name, tool_event_payload(call, result))
+    messages.append(tool_message(result, call))
+    replace_tool_call(tool_calls, tool_call_with_result(call, result))
 
 
 def plan_tool_calls(
@@ -382,11 +366,4 @@ async def aexecute_tool_calls(
                 results[call.id] = result
     for call in ordered_calls:
         result = results.get(call.id, ToolResult(error="Tool execution failed"))
-        if result.error:
-            config.emit(
-                EventType.TOOL_FAILED, call.name, {"tool_call_id": call.id, "error": result.error}
-            )
-        else:
-            config.emit(EventType.TOOL_COMPLETED, call.name, tool_event_payload(call, result))
-        messages.append(tool_message(result, call))
-        replace_tool_call(tool_calls, tool_call_with_result(call, result))
+        record_tool_result(config, call, result, messages, tool_calls)

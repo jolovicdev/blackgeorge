@@ -82,3 +82,8 @@ def test_missing_db_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     missing = str(tmp_path / "missing.db")
     assert main(["--db", missing, "runs", "list"]) == 1
     assert missing in capsys.readouterr().err
+
+
+def test_negative_limit_returns_error(db_path: str, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--db", db_path, "runs", "list", "--limit", "-1"]) == 1
+    assert "non-negative" in capsys.readouterr().err

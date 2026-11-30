@@ -189,3 +189,19 @@ def test_vector_memory_store_preserves_existing_collection_dimensions(tmp_path: 
 
     assert upgraded_store.read("legacy", "scope1") == "legacy text"
     assert upgraded_store.read("new", "scope1") == "new text"
+
+
+def test_vector_memory_preserves_json_like_strings_and_returns_top_k_unique_keys(
+    tmp_path: Path,
+) -> None:
+    store = VectorMemoryStore(str(tmp_path / "chroma_types"), chunk_size=20, chunk_overlap=0)
+    store.write("num_str", "123", "s1")
+    store.write("null_str", "null", "s1")
+    store.write("long_a", "alpha " * 20, "s1")
+    store.write("long_b", "alpha beta " * 20, "s1")
+
+    assert store.read("num_str", "s1") == "123"
+    assert store.read("null_str", "s1") == "null"
+    hits = store.search("alpha", "s1", top_k=2)
+    assert len(hits) == 2
+    assert len({key for key, _ in hits}) == 2

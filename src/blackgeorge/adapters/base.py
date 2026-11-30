@@ -1,3 +1,5 @@
+from collections.abc import AsyncIterable, Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +23,20 @@ class StructuredResponse:
 
 
 class BaseModelAdapter:
+    @contextmanager
+    def callback_scope(
+        self, run_id: str, emit: Callable[[str, str, dict[str, Any]], None]
+    ) -> Iterator[None]:
+        set_ctx = getattr(self, "set_callback_context", None)
+        clear_ctx = getattr(self, "clear_callback_context", None)
+        if callable(set_ctx):
+            set_ctx(run_id, emit)
+        try:
+            yield
+        finally:
+            if callable(clear_ctx):
+                clear_ctx()
+
     def complete(
         self,
         *,
@@ -37,7 +53,7 @@ class BaseModelAdapter:
         extra_body: dict[str, Any] | None = None,
         num_retries: int | None = None,
         response_schema: Any = None,
-    ) -> ModelResponse | list[dict[str, Any]]:
+    ) -> ModelResponse | Iterable[Any]:
         raise NotImplementedError
 
     async def acomplete(
@@ -56,7 +72,7 @@ class BaseModelAdapter:
         extra_body: dict[str, Any] | None = None,
         num_retries: int | None = None,
         response_schema: Any = None,
-    ) -> ModelResponse | Any:
+    ) -> ModelResponse | AsyncIterable[Any] | Iterable[Any]:
         raise NotImplementedError
 
     def structured_complete(

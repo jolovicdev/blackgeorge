@@ -124,3 +124,18 @@ async def test_aevaluate_async() -> None:
     cases = [EvalCase(name="async", job=Job(input="hi"), contains=("async",))]
     results = await aevaluate(_desk(adapter), Worker(name="W"), cases)
     assert results[0].passed is True
+
+
+def test_evaluate_marks_case_failed_when_judge_fails() -> None:
+    adapter = ScriptedAdapter([_response("good"), _response("not valid json")])
+    cases = [EvalCase(name="case", job=Job(input="hi"))]
+    results = evaluate(
+        _desk(adapter),
+        Worker(name="W"),
+        cases,
+        judge=Worker(name="Judge"),
+        rubric="rate the answer",
+        min_score=0.0,
+    )
+    assert results[0].passed is False
+    assert "judge run failed" in results[0].failures

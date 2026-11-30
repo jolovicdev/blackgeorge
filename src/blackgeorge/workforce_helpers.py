@@ -8,6 +8,7 @@ from blackgeorge.core.message import Message
 from blackgeorge.core.report import Report
 from blackgeorge.core.types import RunStatus
 from blackgeorge.store.state import RunState
+from blackgeorge.tools.base import Tool
 from blackgeorge.worker import Worker
 
 
@@ -67,7 +68,18 @@ def root_job(payload: dict[str, Any], fallback: Job) -> Job:
     raw = payload.get("root_job")
     if raw is None:
         return fallback
-    return Job.model_validate(raw)
+    job = Job.model_validate(raw)
+    if fallback.tools_override is not None and job.tools_override is not None:
+        runtime_by_name = {
+            item.name: item for item in fallback.tools_override if isinstance(item, Tool)
+        }
+        if runtime_by_name:
+            restored = [
+                runtime_by_name.get(item, item) if isinstance(item, str) else item
+                for item in job.tools_override
+            ]
+            job = job.model_copy(update={"tools_override": restored})
+    return job
 
 
 def default_reducer(
@@ -81,6 +93,32 @@ def default_reducer(
     return aggregate_reports(reports, run_id, events, status)
 
 
+def _message_signature(message: Message) -> tuple[Any, ...]:
+    tool_calls = tuple((call.id, call.name) for call in message.tool_calls)
+    content = message.content if isinstance(message.content, str) else repr(message.content)
+    return (message.role, content, message.tool_call_id, tool_calls)
+
+
+def _strip_handed_over_prefix(
+    messages: list[Message],
+    previous_non_system: list[Message],
+) -> list[Message]:
+    if not previous_non_system:
+        return list(messages)
+    system_end = 0
+    while system_end < len(messages) and messages[system_end].role == "system":
+        system_end += 1
+    prefix_end = system_end + len(previous_non_system)
+    if prefix_end > len(messages):
+        return list(messages)
+    candidate = messages[system_end:prefix_end]
+    if [_message_signature(msg) for msg in candidate] != [
+        _message_signature(msg) for msg in previous_non_system
+    ]:
+        return list(messages)
+    return [*messages[:system_end], *messages[prefix_end:]]
+
+
 def merge_swarm_reports(
     reports: list[Report],
     final_report: Report,
@@ -91,16 +129,12 @@ def merge_swarm_reports(
     all_tool_calls.extend(final_report.tool_calls)
     all_errors = [error for rep in reports for error in rep.errors]
     all_errors.extend(final_report.errors)
-    all_messages: list[Message] = [msg for rep in reports for msg in rep.messages]
-    seen_ids: set[str] = set()
-    unique_messages: list[Message] = []
-    for msg in all_messages:
-        msg_id = getattr(msg, "id", None) or getattr(msg, "tool_call_id", None)
-        if msg_id and msg_id in seen_ids:
-            continue
-        if msg_id:
-            seen_ids.add(msg_id)
-        unique_messages.append(msg)
+    all_reports = [*reports, final_report]
+    merged_messages: list[Message] = list(all_reports[0].messages)
+    previous_non_system = [msg for msg in all_reports[0].messages if msg.role != "system"]
+    for rep in all_reports[1:]:
+        merged_messages.extend(_strip_handed_over_prefix(rep.messages, previous_non_system))
+        previous_non_system = [msg for msg in rep.messages if msg.role != "system"]
     merged_metrics: dict[str, Any] = {}
     for rep in reports:
         merged_metrics.update(rep.metrics)
@@ -109,7 +143,7 @@ def merge_swarm_reports(
         update={
             "tool_calls": all_tool_calls,
             "errors": all_errors,
-            "messages": unique_messages,
+            "messages": merged_messages,
             "metrics": merged_metrics,
         }
     )
@@ -123,7 +157,7 @@ def aggregate_reports(
 ) -> Report:
     has_data = any(report.data is not None for _, report in reports)
     content_parts: list[str] = []
-    data: Any | None = None
+    data: Any = None
     if has_data:
         data = []
         for worker, report in reports:

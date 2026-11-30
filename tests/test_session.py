@@ -564,3 +564,45 @@ def test_sqlite_session_store_limit_semantics(tmp_path) -> None:
         store.list_sessions(limit=-1)
     store.close()
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_session_astream_run_early_break_completes_and_persists_history(tmp_path) -> None:
+    import contextlib
+
+    from blackgeorge.adapters.base import BaseModelAdapter
+
+    class SlowStreamAdapter(BaseModelAdapter):
+        async def acomplete(self, **kwargs: object) -> object:
+            async def stream() -> object:
+                yield {"choices": [{"delta": {"content": "hello "}}]}
+                await asyncio.sleep(0.02)
+                yield {"choices": [{"delta": {"content": "world"}}]}
+
+            return stream()
+
+    run_store = InMemoryRunStore()
+    desk = Desk(
+        model="fake",
+        adapter=SlowStreamAdapter(),
+        run_store=run_store,
+        storage_dir=str(tmp_path),
+    )
+    worker = Worker(name="Assistant", model="fake")
+    session = desk.session(worker)
+    assert session is not None
+
+    seen_events = 0
+    async with contextlib.aclosing(session.astream_run("hi")) as events:
+        async for _event in events:
+            seen_events += 1
+            break
+
+    assert seen_events == 1
+    history = session.history()
+    assert [msg.role for msg in history] == ["user", "assistant"]
+    assert [msg.content for msg in history] == ["hi", "hello world"]
+    runs = run_store.list_runs()
+    assert len(runs) == 1
+    assert runs[0].status == "completed"
+    session.close()

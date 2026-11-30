@@ -50,3 +50,16 @@ def test_get_logger() -> None:
     logger = get_logger("test_module")
     assert isinstance(logger, StructuredLogger)
     assert logger.logger.name == "test_module"
+
+
+def test_structured_logger_preserves_reserved_fields() -> None:
+    log_stream = StringIO()
+    handler = logging.StreamHandler(log_stream)
+    logger = StructuredLogger("test_reserved", logging.INFO)
+    logger.logger.handlers.clear()
+    logger.logger.addHandler(handler)
+    logger.with_context(message="clobbered").info("real message", level="FAKE", timestamp="0")
+    log_data = json.loads(log_stream.getvalue().strip())
+    assert log_data["level"] == "INFO"
+    assert log_data["message"] == "real message"
+    assert log_data["timestamp"] != "0"

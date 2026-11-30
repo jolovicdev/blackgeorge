@@ -170,7 +170,7 @@ Available event types:
 | Event Type | Description | Payload Fields |
 |------------|-------------|----------------|
 | `workforce.started` | Workforce run started | none |
-| `workforce.completed` | Workforce run finished | none |
+| `workforce.completed` | Workforce run completed successfully (not emitted on pause or failure) | none |
 
 ### Workflow step events
 

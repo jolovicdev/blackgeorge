@@ -1,8 +1,9 @@
 import asyncio
+import contextlib
 import inspect
-import json
+import threading
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterable, Callable, Iterable, Iterator
 from typing import Any, cast
 
 from blackgeorge.adapters.base import ModelResponse, StructuredResponse
@@ -16,12 +17,9 @@ from blackgeorge.core.report import Report
 from blackgeorge.core.usage import record_turn, restore_totals, totals_from_metrics
 from blackgeorge.runner.loop_state import CompletionContext, LoopState
 from blackgeorge.runner.streaming import (
-    append_tool_error,
-    chunk_tool_call_deltas,
+    StreamToolCallAccumulator,
     is_stream_unsupported_error,
     parse_structured_stream_json,
-    stream_value,
-    streamed_tool_calls,
 )
 from blackgeorge.store.state import RunState
 from blackgeorge.tools.base import Tool, ToolResult
@@ -38,13 +36,9 @@ from blackgeorge.worker_messages import (
     chunk_thinking_blocks,
     chunk_usage,
     emit_assistant_message,
-    ensure_content,
     messages_to_payload,
     render_input,
-    replace_tool_call,
     system_message,
-    tool_call_with_result,
-    tool_message,
     tool_schemas,
 )
 from blackgeorge.worker_runner_helpers import (
@@ -52,7 +46,7 @@ from blackgeorge.worker_runner_helpers import (
     build_error_report,
     build_report,
     plan_tool_calls,
-    tool_event_payload,
+    record_tool_result,
 )
 from blackgeorge.worker_tools import resume_argument_key, update_arguments
 
@@ -82,6 +76,12 @@ CONFIRMATION_DECLINES = {
     "reject",
     "rejected",
 }
+
+_STREAM_END = object()
+
+
+def _next_chunk(iterator: Iterator[Any]) -> Any:
+    return next(iterator, _STREAM_END)
 
 
 def _confirmation_approved(decision: Any) -> bool:
@@ -157,6 +157,48 @@ class WorkerRunner:
             return None
         return self.toolbelt.resolve(tool_name)
 
+    async def _call_adapter(
+        self,
+        *,
+        config: RunConfig,
+        model: str,
+        messages: list[Message],
+        tools: list[Tool],
+        stream: bool,
+        thinking: dict[str, Any] | None = None,
+        drop_params: bool | None = None,
+        extra_body: dict[str, Any] | None = None,
+        response_schema: Any = None,
+    ) -> ModelResponse | AsyncIterable[Any] | Iterable[Any]:
+        base_kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages_to_payload(messages),
+            "tools": tool_schemas(tools) if tools else None,
+            "tool_choice": "auto" if tools else None,
+            "temperature": config.temperature,
+            "max_tokens": config.max_tokens,
+            "stream": stream,
+            "stream_options": config.stream_options,
+            "thinking": thinking,
+            "drop_params": drop_params,
+            "extra_body": extra_body,
+            "num_retries": config.num_retries,
+        }
+        optional_kwargs = (
+            {"response_schema": response_schema} if response_schema is not None else {}
+        )
+        try:
+            return await config.adapter.acomplete(
+                **base_kwargs,
+                **_supported_kwargs(config.adapter.acomplete, optional_kwargs),
+            )
+        except NotImplementedError:
+            return await asyncio.to_thread(
+                config.adapter.complete,
+                **base_kwargs,
+                **_supported_kwargs(config.adapter.complete, optional_kwargs),
+            )
+
     async def _astructured_completion(
         self,
         *,
@@ -174,9 +216,7 @@ class WorkerRunner:
             "extra_body": job.extra_body,
             "num_retries": config.num_retries,
         }
-        if hasattr(config.adapter, "set_callback_context"):
-            config.adapter.set_callback_context(config.run_id, config.emit)
-        try:
+        with config.adapter.callback_scope(config.run_id, config.emit):
             try:
                 astructured_complete = config.adapter.astructured_complete
                 result = await astructured_complete(
@@ -196,9 +236,6 @@ class WorkerRunner:
                     retries=config.structured_output_retries,
                     **_supported_kwargs(structured_complete, options),
                 )
-        finally:
-            if hasattr(config.adapter, "clear_callback_context"):
-                config.adapter.clear_callback_context()
         if isinstance(result, StructuredResponse):
             _record_usage(ctx, result.usage)
             return result.data
@@ -214,47 +251,23 @@ class WorkerRunner:
         thinking: dict[str, Any] | None = None,
         drop_params: bool | None = None,
         extra_body: dict[str, Any] | None = None,
+        response_schema: Any = None,
     ) -> ModelResponse:
-        if hasattr(config.adapter, "set_callback_context"):
-            config.adapter.set_callback_context(config.run_id, config.emit)
-        try:
-            try:
-                response = await config.adapter.acomplete(
-                    model=model,
-                    messages=messages_to_payload(messages),
-                    tools=tool_schemas(tools) if tools else None,
-                    tool_choice="auto" if tools else None,
-                    temperature=config.temperature,
-                    max_tokens=config.max_tokens,
-                    stream=False,
-                    stream_options=config.stream_options,
-                    thinking=thinking,
-                    drop_params=drop_params,
-                    extra_body=extra_body,
-                    num_retries=config.num_retries,
-                )
-            except NotImplementedError:
-                response = await asyncio.to_thread(
-                    config.adapter.complete,
-                    model=model,
-                    messages=messages_to_payload(messages),
-                    tools=tool_schemas(tools) if tools else None,
-                    tool_choice="auto" if tools else None,
-                    temperature=config.temperature,
-                    max_tokens=config.max_tokens,
-                    stream=False,
-                    stream_options=config.stream_options,
-                    thinking=thinking,
-                    drop_params=drop_params,
-                    extra_body=extra_body,
-                    num_retries=config.num_retries,
-                )
-            if isinstance(response, ModelResponse):
-                return response
-            return ModelResponse(content=None, tool_calls=[], usage={}, raw=response)
-        finally:
-            if hasattr(config.adapter, "clear_callback_context"):
-                config.adapter.clear_callback_context()
+        with config.adapter.callback_scope(config.run_id, config.emit):
+            response = await self._call_adapter(
+                config=config,
+                model=model,
+                messages=messages,
+                tools=tools,
+                stream=False,
+                thinking=thinking,
+                drop_params=drop_params,
+                extra_body=extra_body,
+                response_schema=response_schema,
+            )
+        if isinstance(response, ModelResponse):
+            return response
+        return ModelResponse(content=None, tool_calls=[], usage={}, raw=response)
 
     async def _astream_completion(
         self,
@@ -269,56 +282,19 @@ class WorkerRunner:
         extra_body: dict[str, Any] | None = None,
         response_schema: Any = None,
     ) -> ModelResponse:
-        schema_kwargs = {"response_schema": response_schema} if response_schema is not None else {}
-        if hasattr(config.adapter, "set_callback_context"):
-            config.adapter.set_callback_context(config.run_id, config.emit)
-        try:
+        with config.adapter.callback_scope(config.run_id, config.emit):
             try:
-                stream = await config.adapter.acomplete(
+                stream = await self._call_adapter(
+                    config=config,
                     model=model,
-                    messages=messages_to_payload(messages),
-                    tools=tool_schemas(tools) if tools else None,
-                    tool_choice="auto" if tools else None,
-                    temperature=config.temperature,
-                    max_tokens=config.max_tokens,
+                    messages=messages,
+                    tools=tools,
                     stream=True,
-                    stream_options=config.stream_options,
                     thinking=thinking,
                     drop_params=drop_params,
                     extra_body=extra_body,
-                    num_retries=config.num_retries,
-                    **_supported_kwargs(config.adapter.acomplete, schema_kwargs),
+                    response_schema=response_schema,
                 )
-            except NotImplementedError:
-                try:
-                    stream = await asyncio.to_thread(
-                        config.adapter.complete,
-                        model=model,
-                        messages=messages_to_payload(messages),
-                        tools=tool_schemas(tools) if tools else None,
-                        tool_choice="auto" if tools else None,
-                        temperature=config.temperature,
-                        max_tokens=config.max_tokens,
-                        stream=True,
-                        stream_options=config.stream_options,
-                        thinking=thinking,
-                        drop_params=drop_params,
-                        extra_body=extra_body,
-                        num_retries=config.num_retries,
-                        **_supported_kwargs(config.adapter.complete, schema_kwargs),
-                    )
-                except Exception as exc:
-                    if is_stream_unsupported_error(exc):
-                        return await self._acompletion(
-                            config=config,
-                            model=model,
-                            messages=messages,
-                            tools=tools,
-                            thinking=thinking,
-                            drop_params=drop_params,
-                            extra_body=extra_body,
-                        )
-                    raise
             except Exception as exc:
                 if is_stream_unsupported_error(exc):
                     return await self._acompletion(
@@ -329,6 +305,7 @@ class WorkerRunner:
                         thinking=thinking,
                         drop_params=drop_params,
                         extra_body=extra_body,
+                        response_schema=response_schema,
                     )
                 raise
             if isinstance(stream, ModelResponse):
@@ -346,64 +323,14 @@ class WorkerRunner:
                     thinking=thinking,
                     drop_params=drop_params,
                     extra_body=extra_body,
+                    response_schema=response_schema,
                 )
 
             content_parts: list[str] = []
             reasoning_parts: list[str] = []
             thinking_blocks: list[dict[str, Any]] = []
-            tool_states: list[dict[str, Any]] = []
-            keyed_states: dict[tuple[str, Any], dict[str, Any]] = {}
-            known_tool_names = {tool.name for tool in tools}
+            accumulator = StreamToolCallAccumulator({tool.name for tool in tools}, on_token)
             usage: dict[str, Any] = {}
-
-            def can_reuse_position(
-                state: dict[str, Any],
-                stable_keys: list[tuple[str, int | str]],
-                position: int,
-                name: str,
-                arguments_value: Any,
-                from_message_payload: bool,
-            ) -> bool:
-                existing_keys = cast(set[tuple[str, int | str]], state["stable_keys"])
-                if any(
-                    existing[0] == incoming[0] and existing != incoming
-                    for existing in existing_keys
-                    for incoming in stable_keys
-                ):
-                    return False
-                # an unseen index that differs from this position belongs to a different tool
-                if any(
-                    incoming[0] == "index" and incoming[1] != position for incoming in stable_keys
-                ):
-                    return False
-                existing_name = cast(str, state["name"])
-                if (
-                    existing_name
-                    and name
-                    and not name.startswith(existing_name)
-                    and not existing_name.startswith(name)
-                    and f"{existing_name}{name}" not in known_tool_names
-                ):
-                    return False
-                argument_parts = cast(list[str], state["arguments_parts"])
-                existing_arguments = "".join(argument_parts)
-                arguments_obj = state.get("arguments_obj")
-                try:
-                    arguments_complete = isinstance(arguments_obj, dict) or (
-                        bool(existing_arguments.strip())
-                        and isinstance(json.loads(existing_arguments), dict)
-                    )
-                except (TypeError, ValueError):
-                    arguments_complete = False
-                if not stable_keys or not arguments_complete:
-                    return True
-                if not from_message_payload:
-                    return False
-                if isinstance(arguments_value, str):
-                    return arguments_value == existing_arguments
-                if isinstance(arguments_value, dict):
-                    return arguments_value == arguments_obj
-                return False
 
             def process_chunk(chunk: Any) -> None:
                 nonlocal usage
@@ -411,86 +338,7 @@ class WorkerRunner:
                 if token:
                     content_parts.append(token)
                     on_token(token, "content")
-                tool_deltas, from_message_payload = chunk_tool_call_deltas(chunk)
-                for position, tool_delta in enumerate(tool_deltas):
-                    index_value = stream_value(tool_delta, "index")
-                    call_id_value = stream_value(tool_delta, "id")
-                    function = stream_value(tool_delta, "function")
-                    name_value = stream_value(function, "name")
-                    name = name_value.strip() if isinstance(name_value, str) else ""
-                    arguments_value = stream_value(function, "arguments")
-                    stable_keys: list[tuple[str, int | str]] = []
-                    if isinstance(index_value, int):
-                        stable_keys.append(("index", index_value))
-                    if isinstance(call_id_value, str) and call_id_value:
-                        stable_keys.append(("id", call_id_value))
-                    fallback_key = ("position", position)
-                    state = None
-                    for key in stable_keys:
-                        state = keyed_states.get(key)
-                        if state is not None:
-                            break
-                    if state is None:
-                        fallback_state = keyed_states.get(fallback_key)
-                        if fallback_state is not None and can_reuse_position(
-                            fallback_state,
-                            stable_keys,
-                            position,
-                            name,
-                            arguments_value,
-                            from_message_payload,
-                        ):
-                            state = fallback_state
-                    if state is None:
-                        state = {
-                            "id": None,
-                            "name": "",
-                            "arguments_parts": [],
-                            "arguments_obj": None,
-                            "error": None,
-                            "stable_keys": set(),
-                        }
-                        tool_states.append(state)
-                    state_stable_keys = cast(set[tuple[str, int | str]], state["stable_keys"])
-                    state_stable_keys.update(stable_keys)
-                    for key in stable_keys:
-                        keyed_states[key] = state
-                    # a keyed delta must not claim a position slot owned by a different tool
-                    occupant = keyed_states.get(fallback_key)
-                    if occupant is None or occupant is state or not stable_keys:
-                        keyed_states[fallback_key] = state
-                    if isinstance(call_id_value, str) and call_id_value:
-                        state["id"] = call_id_value
-                    if isinstance(name_value, str) and name:
-                        existing_name = cast(str, state["name"])
-                        if not existing_name or name.startswith(existing_name):
-                            state["name"] = name
-                        elif not existing_name.startswith(name):
-                            state["name"] = f"{existing_name}{name}"
-                    if isinstance(arguments_value, str):
-                        argument_parts = cast(list[str], state["arguments_parts"])
-                        if from_message_payload:
-                            if "".join(argument_parts) != arguments_value:
-                                argument_parts.clear()
-                                argument_parts.append(arguments_value)
-                                if arguments_value:
-                                    on_token(arguments_value, "tool_argument")
-                        else:
-                            argument_parts.append(arguments_value)
-                            if arguments_value:
-                                on_token(arguments_value, "tool_argument")
-                    elif isinstance(arguments_value, dict):
-                        merged = dict(state.get("arguments_obj") or {})
-                        merged.update(arguments_value)
-                        state["arguments_obj"] = merged
-                        serialized = json.dumps(arguments_value, ensure_ascii=True)
-                        if serialized:
-                            on_token(serialized, "tool_argument")
-                    elif arguments_value is not None:
-                        state["error"] = append_tool_error(
-                            cast(str | None, state.get("error")),
-                            f"Unsupported tool arguments type: {type(arguments_value).__name__}",
-                        )
+                accumulator.consume_chunk(chunk)
                 reasoning = chunk_reasoning_content(chunk)
                 if reasoning:
                     reasoning_parts.append(reasoning)
@@ -501,36 +349,66 @@ class WorkerRunner:
                 if usage_chunk:
                     usage = usage_chunk
 
+            stream_lock = threading.Lock()
+            close_requested = False
+            in_next = False
+            sync_close = getattr(stream, "close", None) if not is_async_stream else None
+
+            def next_chunk_safe(iterator: Iterator[Any]) -> Any:
+                nonlocal in_next
+                with stream_lock:
+                    if close_requested:
+                        return _STREAM_END
+                    in_next = True
+                try:
+                    return _next_chunk(iterator)
+                finally:
+                    should_close = False
+                    with stream_lock:
+                        in_next = False
+                        should_close = close_requested
+                    if should_close and callable(sync_close):
+                        with contextlib.suppress(Exception):
+                            sync_close()
+
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
                 try:
                     if is_async_stream:
-                        async for chunk in stream:
+                        async for chunk in cast(AsyncIterable[Any], stream):
                             process_chunk(chunk)
                     else:
-                        for chunk in cast(Iterable[Any], stream):
+                        iterator = iter(cast(Iterable[Any], stream))
+                        while True:
+                            chunk = await asyncio.to_thread(next_chunk_safe, iterator)
+                            if chunk is _STREAM_END:
+                                break
                             process_chunk(chunk)
                 finally:
-                    if hasattr(stream, "aclose"):
-                        await stream.aclose()
-                    elif hasattr(stream, "close"):
-                        stream.close()
+                    aclose = getattr(stream, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
+                    elif callable(sync_close):
+                        should_close_now = False
+                        with stream_lock:
+                            close_requested = True
+                            should_close_now = not in_next
+                        if should_close_now:
+                            sync_close()
             return ModelResponse(
                 content="".join(content_parts),
                 reasoning_content="".join(reasoning_parts) or None,
                 thinking_blocks=thinking_blocks or None,
-                tool_calls=streamed_tool_calls(tool_states),
+                tool_calls=accumulator.build(),
                 usage=usage,
                 raw=stream,
             )
-        finally:
-            if hasattr(config.adapter, "clear_callback_context"):
-                config.adapter.clear_callback_context()
 
     async def _apply_context_summary(
         self,
         ctx: CompletionContext,
         *,
+        job: Job | None = None,
         preserve_recent: bool = True,
         message_limit: int | None = None,
     ) -> bool:
@@ -545,11 +423,18 @@ class WorkerRunner:
             model_registered=ctx.state.model_registered,
             preserve_recent=preserve_recent,
             message_limit=message_limit,
+            run_id=ctx.config.run_id,
+            usage_totals=ctx.config.usage_totals,
+            num_retries=ctx.config.num_retries,
+            drop_params=job.drop_params if job is not None else None,
+            extra_body=job.extra_body if job is not None else None,
         )
 
-    async def _retry_context_or_report(self, ctx: CompletionContext) -> Report | None:
+    async def _retry_context_or_report(
+        self, ctx: CompletionContext, job: Job | None = None
+    ) -> Report | None:
         return await ctx.handle_context_limit(
-            lambda: self._apply_context_summary(ctx, preserve_recent=False)
+            lambda: self._apply_context_summary(ctx, job=job, preserve_recent=False)
         )
 
     async def _acquire_turn_response(
@@ -578,7 +463,7 @@ class WorkerRunner:
             except Exception as exc:
                 if not is_context_limit_error(exc):
                     raise
-                report = await self._retry_context_or_report(ctx)
+                report = await self._retry_context_or_report(ctx, job)
                 return None, report
 
         if (
@@ -602,7 +487,7 @@ class WorkerRunner:
             except Exception as exc:
                 if not is_context_limit_error(exc):
                     raise
-                report = await self._retry_context_or_report(ctx)
+                report = await self._retry_context_or_report(ctx, job)
                 return None, report
             _record_usage(ctx, streamed.usage)
             try:
@@ -616,7 +501,7 @@ class WorkerRunner:
                     )
                 except Exception as exc:
                     if is_context_limit_error(exc):
-                        report = await self._retry_context_or_report(ctx)
+                        report = await self._retry_context_or_report(ctx, job)
                         return None, report
                     return None, ctx.fail(str(exc))
             return None, ctx.finalize_structured(data)
@@ -630,7 +515,7 @@ class WorkerRunner:
                 )
             except Exception as exc:
                 if is_context_limit_error(exc):
-                    report = await self._retry_context_or_report(ctx)
+                    report = await self._retry_context_or_report(ctx, job)
                     return None, report
                 return None, ctx.fail(str(exc))
             return None, ctx.finalize_structured(data)
@@ -649,7 +534,7 @@ class WorkerRunner:
         except Exception as exc:
             if not is_context_limit_error(exc):
                 raise
-            report = await self._retry_context_or_report(ctx)
+            report = await self._retry_context_or_report(ctx, job)
             return None, report
 
     async def _process_turn_response(
@@ -665,7 +550,7 @@ class WorkerRunner:
         if response.tool_calls:
             assistant_message = Message(
                 role="assistant",
-                content=ensure_content(response.content),
+                content=response.content or "",
                 reasoning_content=response.reasoning_content,
                 thinking_blocks=response.thinking_blocks,
                 tool_calls=response.tool_calls,
@@ -719,7 +604,7 @@ class WorkerRunner:
                 )
             except Exception as exc:
                 if is_context_limit_error(exc):
-                    retry_report = await self._retry_context_or_report(ctx)
+                    retry_report = await self._retry_context_or_report(ctx, job)
                     if retry_report:
                         return retry_report, None, False
                     return None, None, True
@@ -749,7 +634,7 @@ class WorkerRunner:
                 and len(ctx.state.messages) > ctx.config.max_context_messages
             ):
                 await self._apply_context_summary(
-                    ctx, message_limit=ctx.config.max_context_messages
+                    ctx, job=job, message_limit=ctx.config.max_context_messages
                 )
 
             response, report = await self._acquire_turn_response(
@@ -762,6 +647,7 @@ class WorkerRunner:
             if report:
                 return report, None
             if response is None:
+                ctx.state.iteration -= 1
                 continue
             report, state, should_continue = await self._process_turn_response(
                 ctx=ctx,
@@ -797,7 +683,6 @@ class WorkerRunner:
             messages=messages,
             tool_calls=[],
             metrics={},
-            events=config.events,
             errors=[],
             iteration=0,
             context_summaries=0,
@@ -847,50 +732,40 @@ class WorkerRunner:
         tool = self._resolve_resume_tool(state, pending.tool_call.name)
         if tool is None:
             result = ToolResult(error=f"Tool not found: {pending.tool_call.name}")
-            config.emit(
-                EventType.TOOL_FAILED,
-                pending.tool_call.name,
-                {"tool_call_id": pending.tool_call.id, "error": result.error},
-            )
-            messages.append(tool_message(result, pending.tool_call))
-            replace_tool_call(tool_calls, tool_call_with_result(pending.tool_call, result))
+            record_tool_result(config, pending.tool_call, result, messages, tool_calls)
         elif pending.type == "confirmation" and not _confirmation_approved(decision_or_input):
             result = ToolResult(error="Tool execution declined")
-            config.emit(
-                EventType.TOOL_FAILED,
-                pending.tool_call.name,
-                {"tool_call_id": pending.tool_call.id, "error": result.error},
-            )
-            messages.append(tool_message(result, pending.tool_call))
-            replace_tool_call(tool_calls, tool_call_with_result(pending.tool_call, result))
+            record_tool_result(config, pending.tool_call, result, messages, tool_calls)
         else:
             call = pending.tool_call
             if pending.type == "user_input":
                 call = update_arguments(call, resume_argument_key(pending), decision_or_input)
             config.emit(EventType.TOOL_STARTED, tool.name, {"tool_call_id": call.id})
             result = await aexecute_tool(tool, call)
-            if result.error:
-                config.emit(
-                    EventType.TOOL_FAILED,
-                    tool.name,
-                    {"tool_call_id": call.id, "error": result.error},
-                )
-            else:
-                config.emit(EventType.TOOL_COMPLETED, tool.name, tool_event_payload(call, result))
-            messages.append(tool_message(result, call))
-            replace_tool_call(tool_calls, tool_call_with_result(call, result))
+            record_tool_result(config, call, result, messages, tool_calls)
         model_name = config.model_name(worker_model)
         if not model_name:
             errors = ["Worker model not set"]
             config.emit(EventType.WORKER_FAILED, self.name, {"error": errors[-1]})
-            return build_error_report(state.run_id, messages, errors, config.events), None
+            return build_report(
+                config.run_id,
+                "failed",
+                None,
+                None,
+                None,
+                messages,
+                tool_calls,
+                dict(state.metrics),
+                config.events,
+                None,
+                errors,
+            ), None
         loop_state = LoopState(
             run_id=config.run_id,
             worker_name=self.name,
             messages=messages,
             tool_calls=tool_calls,
             metrics=dict(state.metrics),
-            events=config.events,
             errors=[],
             iteration=state.iteration,
             context_summaries=0,
