@@ -16,27 +16,18 @@ class SessionRecord:
 
 class SessionStore:
     def create_session(
-        self,
-        session_id: str,
-        worker_name: str,
-        metadata: dict[str, Any] | None = None,
+        self, session_id: str, worker_name: str, metadata: dict[str, Any] | None = None
     ) -> None:
         raise NotImplementedError
 
-    def update_session(
-        self,
-        session_id: str,
-        metadata: dict[str, Any] | None = None,
-    ) -> None:
+    def update_session(self, session_id: str, metadata: dict[str, Any] | None = None) -> None:
         raise NotImplementedError
 
     def get_session(self, session_id: str) -> SessionRecord | None:
         raise NotImplementedError
 
     def list_sessions(
-        self,
-        worker_name: str | None = None,
-        limit: int | None = None,
+        self, worker_name: str | None = None, limit: int | None = None
     ) -> list[SessionRecord]:
         raise NotImplementedError
 

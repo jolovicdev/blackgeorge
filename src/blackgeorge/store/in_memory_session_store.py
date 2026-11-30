@@ -1,4 +1,5 @@
 import threading
+from dataclasses import replace
 from typing import Any
 
 from blackgeorge.core.message import Message
@@ -13,39 +14,24 @@ class InMemorySessionStore(SessionStore):
         self._messages: dict[str, list[Message]] = {}
 
     def create_session(
-        self,
-        session_id: str,
-        worker_name: str,
-        metadata: dict[str, Any] | None = None,
+        self, session_id: str, worker_name: str, metadata: dict[str, Any] | None = None
     ) -> None:
         with self._lock:
             if session_id in self._sessions:
                 raise ValueError(f"Session '{session_id}' already exists")
             now = utc_now()
             self._sessions[session_id] = SessionRecord(
-                session_id=session_id,
-                worker_name=worker_name,
-                metadata=metadata or {},
-                created_at=now,
-                updated_at=now,
+                session_id, worker_name, now, now, metadata or {}
             )
             self._messages[session_id] = []
 
-    def update_session(
-        self,
-        session_id: str,
-        metadata: dict[str, Any] | None = None,
-    ) -> None:
+    def update_session(self, session_id: str, metadata: dict[str, Any] | None = None) -> None:
         with self._lock:
-            record = self._sessions.get(session_id)
-            if record is None:
+            if (record := self._sessions.get(session_id)) is None:
                 return
-            updated_metadata = metadata if metadata is not None else record.metadata
-            self._sessions[session_id] = SessionRecord(
-                session_id=record.session_id,
-                worker_name=record.worker_name,
-                metadata=updated_metadata,
-                created_at=record.created_at,
+            self._sessions[session_id] = replace(
+                record,
+                metadata=metadata if metadata is not None else record.metadata,
                 updated_at=utc_now(),
             )
 
@@ -54,20 +40,18 @@ class InMemorySessionStore(SessionStore):
             return self._sessions.get(session_id)
 
     def list_sessions(
-        self,
-        worker_name: str | None = None,
-        limit: int | None = None,
+        self, worker_name: str | None = None, limit: int | None = None
     ) -> list[SessionRecord]:
         if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")
         with self._lock:
-            sessions = list(self._sessions.values())
-        if worker_name is not None:
-            sessions = [s for s in sessions if s.worker_name == worker_name]
+            sessions = [
+                s
+                for s in self._sessions.values()
+                if worker_name is None or s.worker_name == worker_name
+            ]
         sessions.sort(key=lambda s: s.updated_at, reverse=True)
-        if limit is not None:
-            sessions = sessions[:limit]
-        return sessions
+        return sessions[:limit] if limit is not None else sessions
 
     def delete_session(self, session_id: str) -> None:
         with self._lock:
@@ -84,4 +68,4 @@ class InMemorySessionStore(SessionStore):
 
     def get_messages(self, session_id: str) -> list[Message]:
         with self._lock:
-            return list(self._messages.get(session_id, []))
+            return list(self._messages.get(session_id, ()))

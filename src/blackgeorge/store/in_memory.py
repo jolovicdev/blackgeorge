@@ -20,14 +20,7 @@ class InMemoryRunStore(RunStore):
                 raise ValueError(f"Run '{run_id}' already exists")
             now = utc_now()
             self._runs[run_id] = RunRecord(
-                run_id=run_id,
-                status="running",
-                input=input_payload,
-                output=None,
-                output_json=None,
-                created_at=now,
-                updated_at=now,
-                state=None,
+                run_id, "running", input_payload, None, None, now, now, None
             )
             self._events[run_id] = []
 
@@ -40,27 +33,14 @@ class InMemoryRunStore(RunStore):
         state: RunState | None,
     ) -> None:
         with self._lock:
-            record = self._runs.get(run_id)
-            now = utc_now()
-            if record is None:
-                self._runs[run_id] = RunRecord(
-                    run_id=run_id,
-                    status=status,
-                    input=None,
-                    output=output,
-                    output_json=output_json,
-                    created_at=now,
-                    updated_at=now,
-                    state=state,
-                )
-                return
+            record, now = self._runs.get(run_id), utc_now()
             self._runs[run_id] = RunRecord(
-                run_id=record.run_id,
+                run_id=run_id,
                 status=status,
-                input=record.input,
+                input=record.input if record is not None else None,
                 output=output,
                 output_json=output_json,
-                created_at=record.created_at,
+                created_at=record.created_at if record is not None else now,
                 updated_at=now,
                 state=state,
             )
@@ -70,26 +50,16 @@ class InMemoryRunStore(RunStore):
             return self._runs.get(run_id)
 
     def list_runs(
-        self,
-        status: RunStatus | None = None,
-        limit: int | None = None,
-        offset: int = 0,
+        self, status: RunStatus | None = None, limit: int | None = None, offset: int = 0
     ) -> list[RunRecord]:
         if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")
         if offset < 0:
             raise ValueError("offset must be non-negative")
         with self._lock:
-            records = [
-                record
-                for record in self._runs.values()
-                if status is None or record.status == status
-            ]
-        records.sort(key=lambda record: record.created_at, reverse=True)
-        records = records[offset:]
-        if limit is not None:
-            records = records[:limit]
-        return records
+            records = [r for r in self._runs.values() if status is None or r.status == status]
+        records.sort(key=lambda r: r.created_at, reverse=True)
+        return records[offset : offset + limit] if limit is not None else records[offset:]
 
     def add_event(self, event: Event) -> None:
         with self._lock:
@@ -97,4 +67,4 @@ class InMemoryRunStore(RunStore):
 
     def get_events(self, run_id: str) -> list[Event]:
         with self._lock:
-            return list(self._events.get(run_id, []))
+            return list(self._events.get(run_id, ()))

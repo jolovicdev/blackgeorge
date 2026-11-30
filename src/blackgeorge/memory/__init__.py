@@ -1,8 +1,11 @@
 from typing import TYPE_CHECKING
 
-from blackgeorge.memory.base import MemoryScope, MemoryStore
-from blackgeorge.memory.external import ExternalMemoryStore
-from blackgeorge.memory.in_memory import InMemoryMemoryStore
+from blackgeorge.memory.base import (
+    ExternalMemoryStore,
+    InMemoryMemoryStore,
+    MemoryScope,
+    MemoryStore,
+)
 from blackgeorge.memory.sqlite import SQLiteMemoryStore
 
 if TYPE_CHECKING:
