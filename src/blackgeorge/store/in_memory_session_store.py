@@ -47,7 +47,7 @@ class InMemorySessionStore(SessionStore):
         with self._lock:
             sessions = [
                 s
-                for s in self._sessions.values()
+                for s in reversed(self._sessions.values())
                 if worker_name is None or s.worker_name == worker_name
             ]
         sessions.sort(key=lambda s: s.updated_at, reverse=True)

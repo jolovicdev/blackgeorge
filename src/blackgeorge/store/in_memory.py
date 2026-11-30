@@ -57,7 +57,9 @@ class InMemoryRunStore(RunStore):
         if offset < 0:
             raise ValueError("offset must be non-negative")
         with self._lock:
-            records = [r for r in self._runs.values() if status is None or r.status == status]
+            records = [
+                r for r in reversed(self._runs.values()) if status is None or r.status == status
+            ]
         records.sort(key=lambda r: r.created_at, reverse=True)
         return records[offset : offset + limit] if limit is not None else records[offset:]
 
