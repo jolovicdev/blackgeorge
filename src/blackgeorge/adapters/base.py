@@ -1,9 +1,35 @@
 from collections.abc import AsyncIterable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Required, TypedDict, Unpack
 
 from blackgeorge.core.tool_call import ToolCall
+
+
+class ModelOptions(TypedDict, total=False):
+    temperature: float | None
+    max_tokens: int | None
+    thinking: dict[str, Any] | None
+    drop_params: bool | None
+    extra_body: dict[str, Any] | None
+    num_retries: int | None
+
+
+class CompleteKwargs(ModelOptions, total=False):
+    model: Required[str]
+    messages: Required[list[dict[str, Any]]]
+    tools: list[dict[str, Any]] | None
+    tool_choice: str | dict[str, Any] | None
+    stream: bool
+    stream_options: dict[str, Any] | None
+    response_schema: Any
+
+
+class StructuredKwargs(ModelOptions, total=False):
+    model: Required[str]
+    messages: Required[list[dict[str, Any]]]
+    response_schema: Required[Any]
+    retries: Required[int]
 
 
 @dataclass(frozen=True)
@@ -27,82 +53,24 @@ class BaseModelAdapter:
     def callback_scope(
         self, run_id: str, emit: Callable[[str, str, dict[str, Any]], None]
     ) -> Iterator[None]:
-        set_ctx = getattr(self, "set_callback_context", None)
-        clear_ctx = getattr(self, "clear_callback_context", None)
-        if callable(set_ctx):
+        if callable(set_ctx := getattr(self, "set_callback_context", None)):
             set_ctx(run_id, emit)
         try:
             yield
         finally:
-            if callable(clear_ctx):
+            if callable(clear_ctx := getattr(self, "clear_callback_context", None)):
                 clear_ctx()
 
-    def complete(
-        self,
-        *,
-        model: str,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
-        tool_choice: str | dict[str, Any] | None,
-        temperature: float | None,
-        max_tokens: int | None,
-        stream: bool,
-        stream_options: dict[str, Any] | None,
-        thinking: dict[str, Any] | None = None,
-        drop_params: bool | None = None,
-        extra_body: dict[str, Any] | None = None,
-        num_retries: int | None = None,
-        response_schema: Any = None,
-    ) -> ModelResponse | Iterable[Any]:
+    def complete(self, **kwargs: Unpack[CompleteKwargs]) -> ModelResponse | Iterable[Any]:
         raise NotImplementedError
 
     async def acomplete(
-        self,
-        *,
-        model: str,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
-        tool_choice: str | dict[str, Any] | None,
-        temperature: float | None,
-        max_tokens: int | None,
-        stream: bool,
-        stream_options: dict[str, Any] | None,
-        thinking: dict[str, Any] | None = None,
-        drop_params: bool | None = None,
-        extra_body: dict[str, Any] | None = None,
-        num_retries: int | None = None,
-        response_schema: Any = None,
+        self, **kwargs: Unpack[CompleteKwargs]
     ) -> ModelResponse | AsyncIterable[Any] | Iterable[Any]:
         raise NotImplementedError
 
-    def structured_complete(
-        self,
-        *,
-        model: str,
-        messages: list[dict[str, Any]],
-        response_schema: Any,
-        retries: int,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        thinking: dict[str, Any] | None = None,
-        drop_params: bool | None = None,
-        extra_body: dict[str, Any] | None = None,
-        num_retries: int | None = None,
-    ) -> Any:
+    def structured_complete(self, **kwargs: Unpack[StructuredKwargs]) -> Any:
         raise NotImplementedError
 
-    async def astructured_complete(
-        self,
-        *,
-        model: str,
-        messages: list[dict[str, Any]],
-        response_schema: Any,
-        retries: int,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        thinking: dict[str, Any] | None = None,
-        drop_params: bool | None = None,
-        extra_body: dict[str, Any] | None = None,
-        num_retries: int | None = None,
-    ) -> Any:
+    async def astructured_complete(self, **kwargs: Unpack[StructuredKwargs]) -> Any:
         raise NotImplementedError

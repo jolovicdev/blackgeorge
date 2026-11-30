@@ -6,22 +6,19 @@ import instructor
 
 class InstructorClientPool:
     def __init__(self) -> None:
-        self._sync: dict[str, Any] = {}
-        self._async: dict[str, Any] = {}
+        self._clients: dict[tuple[str, bool], Any] = {}
         self._lock = threading.Lock()
 
     def get(self, model: str, async_client: bool) -> Any:
+        key = (model, async_client)
         with self._lock:
-            if async_client:
-                if model not in self._async:
-                    self._async[model] = instructor.from_provider(
-                        f"litellm/{model}",
-                        async_client=True,
-                    )
-                return self._async[model]
-            if model not in self._sync:
-                self._sync[model] = instructor.from_provider(f"litellm/{model}")
-            return self._sync[model]
+            if key not in self._clients:
+                self._clients[key] = (
+                    instructor.from_provider(f"litellm/{model}", async_client=True)
+                    if async_client
+                    else instructor.from_provider(f"litellm/{model}")
+                )
+            return self._clients[key]
 
 
 instructor_clients = InstructorClientPool()
