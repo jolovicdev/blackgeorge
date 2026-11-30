@@ -29,34 +29,15 @@ class Blackboard:
         self._lock = Lock()
 
     def write(self, key: str, value: Any, author: str) -> None:
-        now = utc_now()
-        stored_value = deepcopy(value)
-        callbacks: list[BlackboardCallback]
-        global_callbacks: list[BlackboardCallback]
+        now, stored = utc_now(), deepcopy(value)
         with self._lock:
-            if key in self._data:
-                entry = self._data[key]
-                self._data[key] = BlackboardEntry(
-                    key=key,
-                    value=stored_value,
-                    author=author,
-                    created_at=entry.created_at,
-                    updated_at=now,
-                )
-            else:
-                self._data[key] = BlackboardEntry(
-                    key=key,
-                    value=stored_value,
-                    author=author,
-                    created_at=now,
-                    updated_at=now,
-                )
-            callbacks = list(self._subscribers.get(key, []))
-            global_callbacks = list(self._global_subscribers)
-        for callback in callbacks:
-            callback(key, deepcopy(stored_value), author)
-        for callback in global_callbacks:
-            callback(key, deepcopy(stored_value), author)
+            existing = self._data.get(key)
+            self._data[key] = BlackboardEntry(
+                key, stored, author, existing.created_at if existing else now, now
+            )
+            callbacks = [*self._subscribers.get(key, ()), *self._global_subscribers]
+        for cb in callbacks:
+            cb(key, deepcopy(stored), author)
 
     async def awrite(self, key: str, value: Any, author: str) -> None:
         await asyncio.to_thread(self.write, key, value, author)
@@ -71,8 +52,7 @@ class Blackboard:
 
     def read_entry(self, key: str) -> BlackboardEntry | None:
         with self._lock:
-            entry = self._data.get(key)
-        return deepcopy(entry)
+            return deepcopy(self._data.get(key))
 
     async def aread_entry(self, key: str) -> BlackboardEntry | None:
         return await asyncio.to_thread(self.read_entry, key)
@@ -86,17 +66,14 @@ class Blackboard:
 
     def delete(self, key: str) -> bool:
         with self._lock:
-            if key in self._data:
-                del self._data[key]
-                return True
-            return False
+            return self._data.pop(key, None) is not None
 
     async def adelete(self, key: str) -> bool:
         return await asyncio.to_thread(self.delete, key)
 
     def keys(self) -> list[str]:
         with self._lock:
-            return list(self._data.keys())
+            return list(self._data)
 
     async def akeys(self) -> list[str]:
         return await asyncio.to_thread(self.keys)
@@ -110,9 +87,7 @@ class Blackboard:
 
     def subscribe(self, key: str, callback: BlackboardCallback) -> None:
         with self._lock:
-            if key not in self._subscribers:
-                self._subscribers[key] = []
-            self._subscribers[key].append(callback)
+            self._subscribers.setdefault(key, []).append(callback)
 
     async def asubscribe(self, key: str, callback: BlackboardCallback) -> None:
         await asyncio.to_thread(self.subscribe, key, callback)
@@ -126,9 +101,7 @@ class Blackboard:
 
     def unsubscribe_all(self, callback: BlackboardCallback) -> None:
         with self._lock:
-            self._global_subscribers = [
-                registered for registered in self._global_subscribers if registered != callback
-            ]
+            self._global_subscribers = [cb for cb in self._global_subscribers if cb != callback]
 
     async def aunsubscribe_all(self, callback: BlackboardCallback) -> None:
         await asyncio.to_thread(self.unsubscribe_all, callback)

@@ -1,34 +1,18 @@
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from pydantic import BaseModel
 
 from blackgeorge.async_utils import ensure_not_running_loop
 from blackgeorge.collaboration.blackboard import Blackboard
 from blackgeorge.collaboration.channel import Channel
-from blackgeorge.core.event import Event
-from blackgeorge.core.event_types import EventType
-from blackgeorge.core.job import Job
-from blackgeorge.core.message import Message
-from blackgeorge.core.report import Report
-from blackgeorge.core.types import WorkforceMode
+from blackgeorge.config import RunConfig
+from blackgeorge.core import Event, EventType, Job, Message, Report, RunStatus, WorkforceMode
 from blackgeorge.core.usage import restore_totals, with_run_metrics
 from blackgeorge.store.state import RunState
 from blackgeorge.tools.base import Tool
 from blackgeorge.worker import Worker
-
-if TYPE_CHECKING:
-    from blackgeorge.config import RunConfig
-from blackgeorge.workforce_helpers import (
-    aggregate_reports,
-    build_workforce_state,
-    default_reducer,
-    find_worker,
-    merge_swarm_reports,
-    root_job,
-    select_worker_name,
-)
 
 Reducer = Callable[[list[Report]], Report]
 
@@ -36,6 +20,86 @@ Reducer = Callable[[list[Report]], Report]
 class WorkerDecision(BaseModel):
     worker: str
     reason: str | None = None
+
+
+def _select_worker(report: Report, workers: list[Worker]) -> Worker:
+    by_name = {w.name: w for w in workers}
+    if (
+        isinstance(report.data, BaseModel)
+        and isinstance(cand := getattr(report.data, "worker", None), str)
+        and cand in by_name
+    ):
+        return by_name[cand]
+    if report.content:
+        return next((w for w in workers if w.name in report.content), workers[0])
+    return workers[0]
+
+
+def _root_job(payload: dict[str, Any], fallback: Job) -> Job:
+    if (raw := payload.get("root_job")) is None:
+        return fallback
+    job = Job.model_validate(raw)
+    if fallback.tools_override and job.tools_override:
+        by_name = {t.name: t for t in fallback.tools_override if isinstance(t, Tool)}
+        if by_name:
+            restored = [by_name.get(x, x) if isinstance(x, str) else x for x in job.tools_override]
+            job = job.model_copy(update={"tools_override": restored})
+    return job
+
+
+def _msg_sig(msg: Message) -> tuple[Any, ...]:
+    content = msg.content if isinstance(msg.content, str) else repr(msg.content)
+    return (msg.role, content, msg.tool_call_id, tuple((c.id, c.name) for c in msg.tool_calls))
+
+
+def _merge_swarm(reports: list[Report], final_report: Report) -> Report:
+    if not reports:
+        return final_report
+    all_reports = [*reports, final_report]
+    merged, prev = (
+        list(all_reports[0].messages),
+        [_msg_sig(m) for m in all_reports[0].messages if m.role != "system"],
+    )
+    for rep in all_reports[1:]:
+        msgs = rep.messages
+        sys_end = next((i for i, m in enumerate(msgs) if m.role != "system"), len(msgs))
+        pref_end = sys_end + len(prev)
+        if prev and pref_end <= len(msgs) and [_msg_sig(m) for m in msgs[sys_end:pref_end]] == prev:
+            merged.extend([*msgs[:sys_end], *msgs[pref_end:]])
+        else:
+            merged.extend(msgs)
+        prev = [_msg_sig(m) for m in msgs if m.role != "system"]
+    metrics: dict[str, Any] = {}
+    for rep in all_reports:
+        metrics.update(rep.metrics)
+    return final_report.model_copy(
+        update={
+            "tool_calls": [c for r in all_reports for c in r.tool_calls],
+            "errors": [e for r in all_reports for e in r.errors],
+            "messages": merged,
+            "metrics": metrics,
+        }
+    )
+
+
+def _aggregate(
+    reports: list[tuple[Worker, Report]], run_id: str, events: list[Event], status: RunStatus
+) -> Report:
+    data = (
+        [{"worker": w.name, "data": r.data, "content": r.content} for w, r in reports]
+        if any(r.data is not None for _, r in reports)
+        else None
+    )
+    return Report(
+        run_id=run_id,
+        status=status,
+        content="\n\n".join(f"[{w.name}] {r.content or ''}" for w, r in reports),
+        data=data,
+        messages=[m for _, r in reports for m in r.messages],
+        tool_calls=[c for _, r in reports for c in r.tool_calls],
+        events=events,
+        errors=[e for _, r in reports for e in r.errors],
+    )
 
 
 class Workforce:
@@ -53,552 +117,262 @@ class Workforce:
             raise ValueError("Workforce requires at least one worker")
         if mode not in ("managed", "collaborate", "swarm"):
             raise ValueError("mode must be 'managed', 'collaborate', or 'swarm'")
-        worker_names = [worker.name for worker in workers]
-        duplicate_names = sorted(name for name in set(worker_names) if worker_names.count(name) > 1)
-        if duplicate_names:
-            raise ValueError(f"Worker names must be unique: {', '.join(duplicate_names)}")
-        if manager is not None and manager.name in worker_names and manager not in workers:
+        names = [w.name for w in workers]
+        if dups := sorted(n for n in set(names) if names.count(n) > 1):
+            raise ValueError(f"Worker names must be unique: {', '.join(dups)}")
+        if manager is not None and manager.name in names and manager not in workers:
             raise ValueError(f"Manager name conflicts with worker name: {manager.name}")
-        self.workers = list(workers)
-        self.mode = mode
-        self.name = name or "workforce"
-        self.manager = manager
-        self.reducer = reducer
-        self.channel = channel or Channel()
-        self.blackboard = blackboard or Blackboard()
-        self._worker_by_name: dict[str, Worker] = {worker.name: worker for worker in workers}
+        self.workers, self.mode, self.name = list(workers), mode, name or "workforce"
+        self.manager, self.reducer = manager, reducer
+        self.channel, self.blackboard = channel or Channel(), blackboard or Blackboard()
+        self._worker_by_name = {w.name: w for w in workers}
         if manager is not None:
             self._worker_by_name[manager.name] = manager
 
     def _can_parallelize_collaborate(self, job: Job) -> bool:
-        if job.tools_override is not None:
-            return len(job.tools_override) == 0
-        return all(not worker.tools() for worker in self.workers)
+        return (
+            len(job.tools_override) == 0
+            if job.tools_override is not None
+            else all(not w.tools() for w in self.workers)
+        )
+
+    def _paused_state(
+        self, config: RunConfig, job: Job, ws: RunState, stage: str, **payload: Any
+    ) -> RunState:
+        return RunState.paused(
+            config.run_id,
+            "workforce",
+            self.name,
+            job,
+            ws,
+            {
+                "stage": stage,
+                "worker_state": ws.model_dump(mode="json"),
+                "usage_totals": dict(config.usage_totals),
+                **payload,
+            },
+        )
+
+    def _reduce(self, reports: list[tuple[Worker, Report]], config: RunConfig) -> Report:
+        if self.reducer:
+            return self.reducer([r for _, r in reports])
+        status: RunStatus = (
+            "failed" if any(r.status == "failed" for _, r in reports) else "completed"
+        )
+        return _aggregate(reports, config.run_id, config.events, status)
+
+    def _finalize(
+        self, config: RunConfig, report: Report, state: RunState | None
+    ) -> tuple[Report, RunState | None]:
+        if state is None:
+            report = with_run_metrics(report, config.usage_totals)
+            if report.status == "completed":
+                config.emit(EventType.WORKFORCE_COMPLETED, self.name, {})
+        return report, state
 
     async def _arun_collaborate_parallel(
         self,
-        config: "RunConfig",
+        config: RunConfig,
         job: Job,
         drain_async_handlers: Callable[[], Awaitable[object]] | None = None,
     ) -> tuple[Report, RunState | None]:
-        tasks = [asyncio.create_task(worker.arun(config, job)) for worker in self.workers]
+        tasks = [asyncio.create_task(w.arun(config, job)) for w in self.workers]
         try:
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-            for task in pending:
-                task.cancel()
+            _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            for t in pending:
+                t.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
-            results: list[tuple[Report, RunState | None]] = []
-            for task in tasks:
+            paired: list[tuple[Worker, Report, RunState | None]] = []
+            for worker, task in zip(self.workers, tasks, strict=True):
                 try:
-                    results.append(task.result())
+                    rep, ws = task.result()
                 except asyncio.CancelledError:
-                    results.append(
-                        (
-                            Report(
-                                run_id=config.run_id,
-                                status="failed",
-                                messages=[],
-                                tool_calls=[],
-                                metrics={},
-                                events=config.events,
-                                errors=["Worker cancelled due to sibling failure"],
-                            ),
-                            None,
-                        )
+                    rep, ws = (
+                        Report.failed(
+                            config.run_id,
+                            "Worker cancelled due to sibling failure",
+                            events=config.events,
+                        ),
+                        None,
                     )
                 except Exception as exc:
-                    results.append(
-                        (
-                            Report(
-                                run_id=config.run_id,
-                                status="failed",
-                                messages=[],
-                                tool_calls=[],
-                                metrics={},
-                                events=config.events,
-                                errors=[str(exc)],
-                            ),
-                            None,
-                        )
-                    )
-            any_failed = any(report.status == "failed" for report, _ in results)
-            if any_failed:
-                failed_reports = [
-                    (worker, report)
-                    for worker, (report, _) in zip(self.workers, results, strict=True)
-                ]
-                return aggregate_reports(
-                    failed_reports, config.run_id, config.events, "failed"
+                    rep, ws = Report.failed(config.run_id, str(exc), events=config.events), None
+                paired.append((worker, rep, ws))
+            if any(rep.status == "failed" for _, rep, _ in paired):
+                return _aggregate(
+                    [(w, r) for w, r, _ in paired], config.run_id, config.events, "failed"
                 ), None
             reports: list[tuple[Worker, Report]] = []
-            for worker, (report, worker_state) in zip(self.workers, results, strict=True):
-                if worker_state:
-                    state = self._build_paused_state(
+            for worker, rep, ws in paired:
+                if ws:
+                    return rep, self._paused_state(
                         config,
-                        config.run_id,
                         job,
-                        worker_state,
+                        ws,
                         "collaborate",
-                        payload={
-                            "root_job": job.model_dump(mode="json"),
-                            "completed_reports": [
-                                rep.model_dump(mode="json") for _, rep in reports
-                            ],
-                            "pending_worker_index": len(reports),
-                        },
+                        root_job=job.model_dump(mode="json"),
+                        completed_reports=[r.model_dump(mode="json") for _, r in reports],
+                        pending_worker_index=len(reports),
                     )
-                    return report, state
-                reports.append((worker, report))
-            return self._reduce_reports(reports, config.run_id, config.events), None
+                reports.append((worker, rep))
+            return self._reduce(reports, config), None
         except asyncio.CancelledError:
-            for task in tasks:
-                task.cancel()
+            for t in tasks:
+                t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         finally:
             if drain_async_handlers:
                 await drain_async_handlers()
 
-    def _reduce_reports(
-        self, reports: list[tuple[Worker, Report]], run_id: str, events: list[Event]
-    ) -> Report:
-        if self.reducer:
-            return self.reducer([report for _, report in reports])
-        return default_reducer(reports, run_id, events)
-
-    def _build_paused_state(
+    async def _arun_collaborate_seq(
         self,
-        config: "RunConfig",
-        run_id: str,
+        config: RunConfig,
         job: Job,
-        worker_state: RunState,
-        stage: str,
-        payload: dict[str, Any],
-    ) -> RunState:
-        return build_workforce_state(
-            run_id,
-            "paused",
-            self.name,
-            job,
-            worker_state,
-            stage,
-            payload=payload,
-            usage_totals=dict(config.usage_totals),
-        )
-
-    def _swarm_worker(self, name: str | None) -> Worker:
-        if not isinstance(name, str) or not name:
-            raise ValueError("Swarm current worker is missing.")
-        worker = self._worker_by_name.get(name)
-        if worker is None:
-            raise ValueError(f"Swarm current worker '{name}' is not registered.")
-        return worker
-
-    def _resume_failed_report(self, state: RunState, config: "RunConfig", message: str) -> Report:
-        return Report(
-            run_id=state.run_id,
-            status="failed",
-            messages=state.messages,
-            tool_calls=state.tool_calls,
-            metrics=state.metrics,
-            events=config.events,
-            errors=[message],
-        )
-
-    def _swarm_handoff_budget(self, config: "RunConfig") -> int:
-        return max(1, min(config.max_iterations, config.max_tool_calls))
-
-    def _handoff_tool(self, worker: Worker, job: Job, tool_name: str) -> Tool | None:
-        if job.tools_override is not None:
-            resolved: Tool | None = None
-            for item in job.tools_override:
-                if isinstance(item, Tool):
-                    if item.name == tool_name:
-                        resolved = item
-                    continue
-                if isinstance(item, str) and item == tool_name:
-                    candidate = worker.toolbelt.resolve(item)
-                    if candidate is not None and candidate.name == tool_name:
-                        resolved = candidate
-            return resolved
-        return worker.toolbelt.resolve(tool_name)
-
-    def _handoff_allowed_agents(self, worker: Worker, job: Job, tool_name: str) -> set[str] | None:
-        tool = self._handoff_tool(worker, job, tool_name)
-        if tool is None or not tool.requires_handoff:
-            return None
-        properties = tool.schema.get("properties")
-        if not isinstance(properties, dict):
-            return None
-        agent_name_schema = properties.get("agent_name")
-        if not isinstance(agent_name_schema, dict):
-            return None
-        raw_enum = agent_name_schema.get("enum")
-        if not isinstance(raw_enum, list):
-            return None
-        allowed = {item for item in raw_enum if isinstance(item, str) and item}
-        return allowed
-
-    def _handoff_messages(
-        self, report: Report, target_name: str, tool_call_id: str
-    ) -> list[Message]:
-        messages = [message for message in report.messages if message.role != "system"]
-        messages.append(
-            Message(
-                role="tool",
-                content=f"Transferred to {target_name}.",
-                tool_call_id=tool_call_id,
-            )
-        )
-        return messages
+        workers: list[Worker],
+        reports: list[tuple[Worker, Report]],
+    ) -> tuple[Report, RunState | None]:
+        for worker in workers:
+            rep, ws = await worker.arun(config, job)
+            if ws:
+                return rep, self._paused_state(
+                    config,
+                    job,
+                    ws,
+                    "collaborate",
+                    root_job=job.model_dump(mode="json"),
+                    completed_reports=[r.model_dump(mode="json") for _, r in reports],
+                    pending_worker_index=len(reports),
+                )
+            if rep.status == "failed":
+                return _aggregate(
+                    [*reports, (worker, rep)], config.run_id, config.events, "failed"
+                ), None
+            reports.append((worker, rep))
+        return self._reduce(reports, config), None
 
     def _handoff_transition(
-        self, report: Report, current_job: Job, current_worker: Worker
+        self, report: Report, job: Job, worker: Worker
     ) -> tuple[Worker, Job] | None:
-        pending = report.pending_action
-        if pending is None or pending.type != "handoff":
+        if (pending := report.pending_action) is None or pending.type != "handoff":
             return None
-        target_name = pending.tool_call.arguments.get("agent_name")
-        if not isinstance(target_name, str) or not target_name:
+        target = pending.tool_call.arguments.get("agent_name")
+        if not isinstance(target, str) or not target:
             raise ValueError("Handoff target is missing or invalid.")
-        handoff_context = pending.tool_call.arguments.get("context", "")
-        allowed_agents = self._handoff_allowed_agents(
-            current_worker, current_job, pending.tool_call.name
-        )
-        if allowed_agents is not None and target_name not in allowed_agents:
-            raise ValueError(
-                f"Handoff target '{target_name}' is not allowed for worker '{current_worker.name}'."
-            )
-        try:
-            next_worker = self._swarm_worker(target_name)
-        except ValueError:
-            raise ValueError(f"Handoff target '{target_name}' is not in the workforce.") from None
-        messages = self._handoff_messages(report, target_name, pending.tool_call.id)
-        next_job = current_job.model_copy(
+        tname = pending.tool_call.name
+        if job.tools_override is not None:
+            tool: Tool | None = None
+            for item in reversed(job.tools_override):
+                if isinstance(item, Tool) and item.name == tname:
+                    tool = item
+                    break
+                if (
+                    isinstance(item, str)
+                    and item == tname
+                    and (c := worker.toolbelt.resolve(item))
+                    and c.name == tname
+                ):
+                    tool = c
+                    break
+        else:
+            tool = worker.toolbelt.resolve(tname)
+        if tool is not None and tool.requires_handoff:
+            props = tool.schema.get("properties")
+            agent_schema = props.get("agent_name") if isinstance(props, dict) else None
+            raw_enum = agent_schema.get("enum") if isinstance(agent_schema, dict) else None
+            if isinstance(raw_enum, list) and target not in {
+                x for x in raw_enum if isinstance(x, str) and x
+            }:
+                raise ValueError(
+                    f"Handoff target '{target}' is not allowed for worker '{worker.name}'."
+                )
+        if (next_worker := self._worker_by_name.get(target)) is None:
+            raise ValueError(f"Handoff target '{target}' is not in the workforce.")
+        msgs = [
+            *(m for m in report.messages if m.role != "system"),
+            Message(
+                role="tool", content=f"Transferred to {target}.", tool_call_id=pending.tool_call.id
+            ),
+        ]
+        return next_worker, job.model_copy(
             update={
-                "initial_messages": messages,
-                "input": handoff_context or current_job.input,
+                "initial_messages": msgs,
+                "input": pending.tool_call.arguments.get("context", "") or job.input,
             }
-        )
-        return next_worker, next_job
-
-    def _handoff_failed_report(self, report: Report, message: str) -> Report:
-        errors = list(report.errors)
-        errors.append(message)
-        return report.model_copy(
-            update={"status": "failed", "pending_action": None, "errors": errors}
         )
 
     async def _acontinue_swarm(
         self,
-        *,
-        config: "RunConfig",
-        run_id: str,
-        current_worker: Worker,
-        current_job: Job,
-        report: Report,
-        worker_state: RunState | None,
-        handoff_count: int,
-        swarm_history: list[Report],
-    ) -> tuple[Report, RunState | None]:
-        handoff_budget = self._swarm_handoff_budget(config)
-        while True:
-            if worker_state and report.status == "paused":
-                try:
-                    handoff = self._handoff_transition(report, current_job, current_worker)
-                except ValueError as exc:
-                    failed = self._handoff_failed_report(report, str(exc))
-                    return merge_swarm_reports(swarm_history, failed), None
-                if handoff is not None:
-                    handoff_count += 1
-                    if handoff_count > handoff_budget:
-                        failed = self._handoff_failed_report(
-                            report, "Max handoff transitions exceeded."
-                        )
-                        return merge_swarm_reports(swarm_history, failed), None
-                    swarm_history.append(report.model_copy(update={"pending_action": None}))
-                    current_worker, current_job = handoff
-                    report, worker_state = await current_worker.arun(config, current_job)
-                    continue
-            if worker_state:
-                return report, self._build_paused_state(
-                    config,
-                    run_id,
-                    current_job,
-                    worker_state,
-                    "swarm",
-                    payload={
-                        "current_worker": current_worker.name,
-                        "handoff_count": handoff_count,
-                        "swarm_history": [r.model_dump(mode="json") for r in swarm_history],
-                    },
-                )
-            return merge_swarm_reports(swarm_history, report), None
-
-    async def _arun_swarm_mode(
-        self, config: "RunConfig", job: Job
-    ) -> tuple[Report, RunState | None]:
-        current_worker = self.manager or self.workers[0]
-        report, worker_state = await current_worker.arun(config, job)
-        return await self._acontinue_swarm(
-            config=config,
-            run_id=config.run_id,
-            current_worker=current_worker,
-            current_job=job,
-            report=report,
-            worker_state=worker_state,
-            handoff_count=0,
-            swarm_history=[],
-        )
-
-    async def _arun_managed_mode(
-        self, config: "RunConfig", job: Job
-    ) -> tuple[Report, RunState | None]:
-        manager = self.manager or self.workers[0]
-        manager_job = Job(
-            input={"task": job.input, "workers": [worker.name for worker in self.workers]},
-            response_schema=WorkerDecision,
-            tools_override=[],
-        )
-        manager_report, manager_state = await manager.arun(config, manager_job)
-        if manager_state:
-            return manager_report, self._build_paused_state(
-                config,
-                config.run_id,
-                job,
-                manager_state,
-                "manager",
-                payload={"root_job": job.model_dump(mode="json")},
-            )
-        if manager_report.status == "failed":
-            return manager_report, None
-        selected_worker = find_worker(
-            self.workers, select_worker_name(manager_report, self.workers)
-        )
-        worker_report, worker_state = await selected_worker.arun(config, job)
-        if worker_state:
-            return worker_report, self._build_paused_state(
-                config,
-                config.run_id,
-                job,
-                worker_state,
-                "worker",
-                payload={
-                    "root_job": job.model_dump(mode="json"),
-                    "selected_worker": selected_worker.name,
-                },
-            )
-        return worker_report, None
-
-    async def _arun_collaborate_mode(
-        self,
-        config: "RunConfig",
+        config: RunConfig,
+        worker: Worker,
         job: Job,
-        drain_async_handlers: Callable[[], Awaitable[object]] | None = None,
+        report: Report,
+        ws: RunState | None,
+        handoff_count: int = 0,
+        history: list[Report] | None = None,
     ) -> tuple[Report, RunState | None]:
-        if self._can_parallelize_collaborate(job):
-            return await self._arun_collaborate_parallel(config, job, drain_async_handlers)
-        reports: list[tuple[Worker, Report]] = []
-        for worker in self.workers:
-            report, worker_state = await worker.arun(config, job)
-            if worker_state:
-                return report, self._build_paused_state(
+        history, budget = (
+            list(history or ()),
+            max(1, min(config.max_iterations, config.max_tool_calls)),
+        )
+        while True:
+            if ws and report.status == "paused":
+                try:
+                    handoff = self._handoff_transition(report, job, worker)
+                    if handoff is not None and (handoff_count := handoff_count + 1) > budget:
+                        raise ValueError("Max handoff transitions exceeded.")
+                except ValueError as exc:
+                    failed = report.model_copy(
+                        update={
+                            "status": "failed",
+                            "pending_action": None,
+                            "errors": [*report.errors, str(exc)],
+                        }
+                    )
+                    return _merge_swarm(history, failed), None
+                if handoff is not None:
+                    history.append(report.model_copy(update={"pending_action": None}))
+                    worker, job = handoff
+                    report, ws = await worker.arun(config, job)
+                    continue
+            if ws:
+                return report, self._paused_state(
                     config,
-                    config.run_id,
                     job,
-                    worker_state,
-                    "collaborate",
-                    payload={
-                        "root_job": job.model_dump(mode="json"),
-                        "completed_reports": [rep.model_dump(mode="json") for _, rep in reports],
-                        "pending_worker_index": len(reports),
-                    },
+                    ws,
+                    "swarm",
+                    current_worker=worker.name,
+                    handoff_count=handoff_count,
+                    swarm_history=[r.model_dump(mode="json") for r in history],
                 )
-            if report.status == "failed":
-                return aggregate_reports(
-                    reports + [(worker, report)], config.run_id, config.events, "failed"
-                ), None
-            reports.append((worker, report))
-        return self._reduce_reports(reports, config.run_id, config.events), None
+            return _merge_swarm(history, report), None
 
-    async def _aresume_swarm_stage(
-        self,
-        config: "RunConfig",
-        state: RunState,
-        payload: dict[str, Any],
-        stored_worker_state: RunState,
-        decision_or_input: Any,
+    async def _afinish_managed(
+        self, config: RunConfig, job: Job, mrep: Report, mstate: RunState | None
     ) -> tuple[Report, RunState | None]:
-        current_worker_name = payload.get("current_worker")
-        if not isinstance(current_worker_name, str) or not current_worker_name:
-            current_worker_name = stored_worker_state.runner_name
-        try:
-            current_worker = self._swarm_worker(current_worker_name)
-        except ValueError as exc:
-            return self._resume_failed_report(state, config, str(exc)), None
-        current_job = state.job
-        handoff_count = payload.get("handoff_count", 0)
-        if (
-            not isinstance(handoff_count, int)
-            or isinstance(handoff_count, bool)
-            or handoff_count < 0
-        ):
-            handoff_count = 0
-        swarm_history_payload = payload.get("swarm_history", [])
-        swarm_history: list[Report] = [Report.model_validate(r) for r in swarm_history_payload]
-        report, worker_state = await current_worker.aresume(
-            config, stored_worker_state, decision_or_input
-        )
-        return await self._acontinue_swarm(
-            config=config,
-            run_id=state.run_id,
-            current_worker=current_worker,
-            current_job=current_job,
-            report=report,
-            worker_state=worker_state,
-            handoff_count=handoff_count,
-            swarm_history=swarm_history,
-        )
-
-    async def _aresume_manager_stage(
-        self,
-        config: "RunConfig",
-        state: RunState,
-        payload: dict[str, Any],
-        stored_worker_state: RunState,
-        decision_or_input: Any,
-    ) -> tuple[Report, RunState | None]:
-        manager = self.manager or self.workers[0]
-        resumed_job = root_job(payload, state.job)
-        manager_report, manager_state = await manager.aresume(
-            config, stored_worker_state, decision_or_input
-        )
-        if manager_state:
-            return manager_report, self._build_paused_state(
-                config,
-                state.run_id,
-                resumed_job,
-                manager_state,
-                "manager",
-                payload={"root_job": resumed_job.model_dump(mode="json")},
+        if mstate:
+            return mrep, self._paused_state(
+                config, job, mstate, "manager", root_job=job.model_dump(mode="json")
             )
-        if manager_report.status == "failed":
-            return manager_report, None
-        worker = find_worker(self.workers, select_worker_name(manager_report, self.workers))
-        report, next_state = await worker.arun(config, resumed_job)
-        if next_state:
-            return report, self._build_paused_state(
-                config,
-                state.run_id,
-                resumed_job,
-                next_state,
-                "worker",
-                payload={
-                    "root_job": resumed_job.model_dump(mode="json"),
-                    "selected_worker": worker.name,
-                },
-            )
-        return report, None
-
-    async def _aresume_worker_stage(
-        self,
-        config: "RunConfig",
-        state: RunState,
-        payload: dict[str, Any],
-        stored_worker_state: RunState,
-        decision_or_input: Any,
-    ) -> tuple[Report, RunState | None]:
-        resumed_job = root_job(payload, state.job)
-        worker = find_worker(self.workers, payload.get("selected_worker"))
-        report, next_state = await worker.aresume(config, stored_worker_state, decision_or_input)
-        if next_state:
-            return report, self._build_paused_state(
-                config,
-                state.run_id,
-                resumed_job,
-                next_state,
-                "worker",
-                payload={
-                    "root_job": resumed_job.model_dump(mode="json"),
-                    "selected_worker": worker.name,
-                },
-            )
-        return report, None
-
-    async def _aresume_collaborate_stage(
-        self,
-        config: "RunConfig",
-        state: RunState,
-        payload: dict[str, Any],
-        stored_worker_state: RunState,
-        decision_or_input: Any,
-    ) -> tuple[Report, RunState | None]:
-        resumed_job = root_job(payload, state.job)
-        completed_reports_payload = payload.get("completed_reports", [])
-        pending_index = payload.get("pending_worker_index", 0)
-        if (
-            not isinstance(pending_index, int)
-            or pending_index < 0
-            or pending_index >= len(self.workers)
-        ):
-            return self._resume_failed_report(state, config, "Invalid pending worker index"), None
-        pending_worker = self.workers[pending_index]
-        report, next_state = await pending_worker.aresume(
-            config, stored_worker_state, decision_or_input
+        if mrep.status == "failed":
+            return mrep, None
+        worker = _select_worker(mrep, self.workers)
+        rep, ws = await worker.arun(config, job)
+        if ws is None:
+            return rep, None
+        return rep, self._paused_state(
+            config,
+            job,
+            ws,
+            "worker",
+            root_job=job.model_dump(mode="json"),
+            selected_worker=worker.name,
         )
-        if next_state:
-            return report, self._build_paused_state(
-                config,
-                state.run_id,
-                resumed_job,
-                next_state,
-                "collaborate",
-                payload={
-                    "root_job": resumed_job.model_dump(mode="json"),
-                    "completed_reports": completed_reports_payload,
-                    "pending_worker_index": pending_index,
-                },
-            )
-        completed_reports = [Report.model_validate(rep) for rep in completed_reports_payload]
-        if len(completed_reports) != pending_index:
-            return self._resume_failed_report(
-                state, config, "Invalid completed reports state"
-            ), None
-        prior_reports = list(zip(self.workers[:pending_index], completed_reports, strict=True))
-        if report.status == "failed":
-            return aggregate_reports(
-                prior_reports + [(pending_worker, report)],
-                state.run_id,
-                config.events,
-                "failed",
-            ), None
-        reports: list[tuple[Worker, Report]] = prior_reports + [(pending_worker, report)]
-        for worker in self.workers[pending_index + 1 :]:
-            rep, next_state = await worker.arun(config, resumed_job)
-            if next_state:
-                return rep, self._build_paused_state(
-                    config,
-                    state.run_id,
-                    resumed_job,
-                    next_state,
-                    "collaborate",
-                    payload={
-                        "root_job": resumed_job.model_dump(mode="json"),
-                        "completed_reports": [r.model_dump(mode="json") for _, r in reports],
-                        "pending_worker_index": len(reports),
-                    },
-                )
-            if rep.status == "failed":
-                return aggregate_reports(
-                    reports + [(worker, rep)], state.run_id, config.events, "failed"
-                ), None
-            reports.append((worker, rep))
-        return self._reduce_reports(reports, state.run_id, config.events), None
 
     def run(
         self,
-        config: "RunConfig",
+        config: RunConfig,
         job: Job,
         drain_async_handlers: Callable[[], Awaitable[object]] | None = None,
     ) -> tuple[Report, RunState | None]:
@@ -607,71 +381,171 @@ class Workforce:
 
     async def arun(
         self,
-        config: "RunConfig",
+        config: RunConfig,
         job: Job,
         drain_async_handlers: Callable[[], Awaitable[object]] | None = None,
     ) -> tuple[Report, RunState | None]:
         config.emit(EventType.WORKFORCE_STARTED, self.name, {})
         if self.mode == "swarm":
-            report, state = await self._arun_swarm_mode(config, job)
+            start = self.manager or self.workers[0]
+            rep, ws = await start.arun(config, job)
+            report, state = await self._acontinue_swarm(config, start, job, rep, ws)
         elif self.mode == "managed":
-            report, state = await self._arun_managed_mode(config, job)
+            mjob = Job(
+                input={"task": job.input, "workers": [w.name for w in self.workers]},
+                response_schema=WorkerDecision,
+                tools_override=[],
+            )
+            mrep, mstate = await (self.manager or self.workers[0]).arun(config, mjob)
+            report, state = await self._afinish_managed(config, job, mrep, mstate)
+        elif self._can_parallelize_collaborate(job):
+            report, state = await self._arun_collaborate_parallel(config, job, drain_async_handlers)
         else:
-            report, state = await self._arun_collaborate_mode(config, job, drain_async_handlers)
-        if state is None:
-            report = with_run_metrics(report, config.usage_totals)
-            if report.status == "completed":
-                config.emit(EventType.WORKFORCE_COMPLETED, self.name, {})
-        return report, state
+            report, state = await self._arun_collaborate_seq(config, job, self.workers, [])
+        return self._finalize(config, report, state)
 
     def resume(
-        self, config: "RunConfig", state: RunState, decision_or_input: Any
+        self, config: RunConfig, state: RunState, decision_or_input: Any
     ) -> tuple[Report, RunState | None]:
         ensure_not_running_loop("resume", "aresume")
         return asyncio.run(self.aresume(config, state, decision_or_input))
 
     async def aresume(
-        self, config: "RunConfig", state: RunState, decision_or_input: Any
+        self, config: RunConfig, state: RunState, decision_or_input: Any
     ) -> tuple[Report, RunState | None]:
         if config.run_id != state.run_id:
             config = config.with_overrides(run_id=state.run_id)
         restore_totals(config.usage_totals, state.payload.get("usage_totals"))
         payload, stage = state.payload, state.payload.get("stage")
-        worker_state_payload = payload.get("worker_state")
-        if worker_state_payload is None:
-            return self._resume_failed_report(state, config, "Missing worker state"), None
-        stored_worker_state = RunState.model_validate(worker_state_payload)
-        if (
-            state.job.tools_override is not None
-            and stored_worker_state.job.tools_override is not None
-        ):
-            stored_worker_state = stored_worker_state.model_copy(
+        if (ws_payload := payload.get("worker_state")) is None:
+            return Report.failed(
+                state.run_id, "Missing worker state", source=state, events=config.events
+            ), None
+        stored_ws = RunState.model_validate(ws_payload)
+        if state.job.tools_override is not None and stored_ws.job.tools_override is not None:
+            stored_ws = stored_ws.model_copy(
                 update={
-                    "job": stored_worker_state.job.model_copy(
+                    "job": stored_ws.job.model_copy(
                         update={"tools_override": state.job.tools_override}
                     )
                 }
             )
         if stage == "swarm":
-            report, next_state = await self._aresume_swarm_stage(
-                config, state, payload, stored_worker_state, decision_or_input
-            )
+            name = payload.get("current_worker")
+            if not isinstance(name, str) or not name:
+                name = stored_ws.runner_name
+            if not isinstance(name, str) or not name:
+                report, next_state = (
+                    Report.failed(
+                        state.run_id,
+                        "Swarm current worker is missing.",
+                        source=state,
+                        events=config.events,
+                    ),
+                    None,
+                )
+            elif (worker := self._worker_by_name.get(name)) is None:
+                report, next_state = (
+                    Report.failed(
+                        state.run_id,
+                        f"Swarm current worker '{name}' is not registered.",
+                        source=state,
+                        events=config.events,
+                    ),
+                    None,
+                )
+            else:
+                hc = payload.get("handoff_count", 0)
+                hc = hc if isinstance(hc, int) and not isinstance(hc, bool) and hc >= 0 else 0
+                history = [Report.model_validate(r) for r in payload.get("swarm_history", [])]
+                rep, ws = await worker.aresume(config, stored_ws, decision_or_input)
+                report, next_state = await self._acontinue_swarm(
+                    config, worker, state.job, rep, ws, hc, history
+                )
         elif stage == "manager":
-            report, next_state = await self._aresume_manager_stage(
-                config, state, payload, stored_worker_state, decision_or_input
+            resumed_job = _root_job(payload, state.job)
+            mrep, mstate = await (self.manager or self.workers[0]).aresume(
+                config, stored_ws, decision_or_input
             )
+            report, next_state = await self._afinish_managed(config, resumed_job, mrep, mstate)
         elif stage == "worker":
-            report, next_state = await self._aresume_worker_stage(
-                config, state, payload, stored_worker_state, decision_or_input
+            resumed_job = _root_job(payload, state.job)
+            worker = next(
+                (w for w in self.workers if w.name == payload.get("selected_worker")),
+                self.workers[0],
             )
+            rep, ws = await worker.aresume(config, stored_ws, decision_or_input)
+            next_state = (
+                self._paused_state(
+                    config,
+                    resumed_job,
+                    ws,
+                    "worker",
+                    root_job=resumed_job.model_dump(mode="json"),
+                    selected_worker=worker.name,
+                )
+                if ws
+                else None
+            )
+            report = rep
         elif stage == "collaborate":
-            report, next_state = await self._aresume_collaborate_stage(
-                config, state, payload, stored_worker_state, decision_or_input
+            resumed_job = _root_job(payload, state.job)
+            completed_payload, idx = (
+                payload.get("completed_reports", []),
+                payload.get("pending_worker_index", 0),
             )
+            if not isinstance(idx, int) or idx < 0 or idx >= len(self.workers):
+                report, next_state = (
+                    Report.failed(
+                        state.run_id,
+                        "Invalid pending worker index",
+                        source=state,
+                        events=config.events,
+                    ),
+                    None,
+                )
+            else:
+                pending_worker = self.workers[idx]
+                rep, ws = await pending_worker.aresume(config, stored_ws, decision_or_input)
+                if ws:
+                    report, next_state = (
+                        rep,
+                        self._paused_state(
+                            config,
+                            resumed_job,
+                            ws,
+                            "collaborate",
+                            root_job=resumed_job.model_dump(mode="json"),
+                            completed_reports=completed_payload,
+                            pending_worker_index=idx,
+                        ),
+                    )
+                elif len(completed := [Report.model_validate(r) for r in completed_payload]) != idx:
+                    report, next_state = (
+                        Report.failed(
+                            state.run_id,
+                            "Invalid completed reports state",
+                            source=state,
+                            events=config.events,
+                        ),
+                        None,
+                    )
+                else:
+                    prior = [
+                        *zip(self.workers[:idx], completed, strict=True),
+                        (pending_worker, rep),
+                    ]
+                    if rep.status == "failed":
+                        report, next_state = (
+                            _aggregate(prior, state.run_id, config.events, "failed"),
+                            None,
+                        )
+                    else:
+                        report, next_state = await self._arun_collaborate_seq(
+                            config, resumed_job, self.workers[idx + 1 :], prior
+                        )
         else:
-            return self._resume_failed_report(state, config, "Unknown workforce stage"), None
-        if next_state is None:
-            report = with_run_metrics(report, config.usage_totals)
-            if report.status == "completed":
-                config.emit(EventType.WORKFORCE_COMPLETED, self.name, {})
-        return report, next_state
+            return Report.failed(
+                state.run_id, "Unknown workforce stage", source=state, events=config.events
+            ), None
+        return self._finalize(config, report, next_state)
