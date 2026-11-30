@@ -26,13 +26,10 @@ _FALLBACK_MIME_TYPES = {
 
 
 def encode_file(file_path: str, mime_type: str | None = None) -> str:
-    if mime_type is None:
-        mime_type, _ = mimetypes.guess_type(file_path)
-        if mime_type is None:
-            ext = Path(file_path).suffix.lower()
-            mime_type = _FALLBACK_MIME_TYPES.get(ext, "application/octet-stream")
-
-    with open(file_path, "rb") as f:
-        encoded = base64.b64encode(f.read()).decode("utf-8")
-
-    return f"data:{mime_type};base64,{encoded}"
+    path = Path(file_path)
+    resolved = (
+        mime_type
+        or mimetypes.guess_type(file_path)[0]
+        or _FALLBACK_MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")
+    )
+    return f"data:{resolved};base64,{base64.b64encode(path.read_bytes()).decode('utf-8')}"

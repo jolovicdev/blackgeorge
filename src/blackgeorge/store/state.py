@@ -2,11 +2,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from blackgeorge.core.job import Job
-from blackgeorge.core.message import Message
-from blackgeorge.core.pending_action import PendingAction
-from blackgeorge.core.tool_call import ToolCall
-from blackgeorge.core.types import RunStatus
+from blackgeorge.core import Job, Message, PendingAction, RunStatus, ToolCall
 
 
 class RunState(BaseModel):
@@ -23,3 +19,27 @@ class RunState(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    @classmethod
+    def paused(
+        cls,
+        run_id: str,
+        runner_type: str,
+        runner_name: str,
+        job: Job,
+        src: "RunState",
+        payload: dict[str, Any],
+    ) -> "RunState":
+        return cls(
+            run_id=run_id,
+            status="paused",
+            runner_type=runner_type,
+            runner_name=runner_name,
+            job=job,
+            messages=src.messages,
+            tool_calls=src.tool_calls,
+            pending_action=src.pending_action,
+            metrics=src.metrics,
+            iteration=src.iteration,
+            payload=payload,
+        )

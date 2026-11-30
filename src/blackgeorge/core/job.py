@@ -7,21 +7,7 @@ from blackgeorge.core.message import Message
 from blackgeorge.utils import new_id
 
 
-def _schema_ref(value: Any) -> dict[str, str] | None:
-    if isinstance(value, type) and issubclass(value, BaseModel):
-        return {"kind": "model", "module": value.__module__, "qualname": value.__qualname__}
-    if isinstance(value, TypeAdapter):
-        inner = getattr(value, "_type", None)
-        if isinstance(inner, type) and issubclass(inner, BaseModel):
-            return {
-                "kind": "adapter_model",
-                "module": inner.__module__,
-                "qualname": inner.__qualname__,
-            }
-    return None
-
-
-def _resolve_ref(module: str, qualname: str) -> Any | None:
+def _resolve_model(module: str, qualname: str) -> type[BaseModel] | None:
     try:
         target: Any = importlib.import_module(module)
     except Exception:
@@ -30,16 +16,7 @@ def _resolve_ref(module: str, qualname: str) -> Any | None:
         target = getattr(target, part, None)
         if target is None:
             return None
-    return target
-
-
-def _parse_schema_string(value: str) -> Any | None:
-    if value.startswith("<class '") and value.endswith("'>"):
-        path = value[len("<class '") : -2]
-        module, _, qualname = path.rpartition(".")
-        if module and qualname:
-            return _resolve_ref(module, qualname)
-    return None
+    return target if isinstance(target, type) and issubclass(target, BaseModel) else None
 
 
 class Job(BaseModel):
@@ -61,38 +38,33 @@ class Job(BaseModel):
     @field_validator("response_schema", mode="before")
     @classmethod
     def _deserialize_response_schema(cls, value: Any) -> Any:
-        if value is None:
-            return None
-        if isinstance(value, (TypeAdapter, type)):
+        if value is None or isinstance(value, (TypeAdapter, type)):
             return value
         if isinstance(value, dict):
-            module = value.get("module")
-            qualname = value.get("qualname")
+            module, qualname = value.get("module"), value.get("qualname")
             if isinstance(module, str) and isinstance(qualname, str):
-                resolved = _resolve_ref(module, qualname)
-                if isinstance(resolved, type) and issubclass(resolved, BaseModel):
-                    if value.get("kind") == "adapter_model":
-                        return TypeAdapter(resolved)
-                    return resolved
-            return None
-        if isinstance(value, str):
-            resolved = _parse_schema_string(value)
-            if isinstance(resolved, type) and issubclass(resolved, BaseModel):
-                return resolved
-            return None
+                model = _resolve_model(module, qualname)
+                if model is not None:
+                    return TypeAdapter(model) if value.get("kind") == "adapter_model" else model
+        elif isinstance(value, str) and value.startswith("<class '") and value.endswith("'>"):
+            module, _, qualname = value[8:-2].rpartition(".")
+            if module and qualname:
+                return _resolve_model(module, qualname)
         return None
 
     @field_serializer("response_schema", when_used="json")
     def _serialize_response_schema(self, value: Any) -> Any:
         if value is None:
             return None
-        ref = _schema_ref(value)
-        if ref is not None:
-            return ref
+        kind, target = (
+            ("adapter_model", getattr(value, "_type", None))
+            if isinstance(value, TypeAdapter)
+            else ("model", value)
+        )
+        if isinstance(target, type) and issubclass(target, BaseModel):
+            return {"kind": kind, "module": target.__module__, "qualname": target.__qualname__}
         return str(value)
 
     @field_serializer("tools_override", when_used="json")
     def _serialize_tools_override(self, value: Any) -> Any:
-        if value is None:
-            return None
-        return [getattr(tool, "name", str(tool)) for tool in value]
+        return None if value is None else [getattr(t, "name", str(t)) for t in value]

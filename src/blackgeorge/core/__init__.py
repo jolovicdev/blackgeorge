@@ -1,4 +1,4 @@
-from blackgeorge.core.event import Event
+from blackgeorge.core.event import Event, EventType
 from blackgeorge.core.job import Job
 from blackgeorge.core.message import Message
 from blackgeorge.core.pending_action import PendingAction
@@ -8,6 +8,7 @@ from blackgeorge.core.types import MessageRole, PendingActionType, RunStatus, Wo
 
 __all__ = [
     "Event",
+    "EventType",
     "Job",
     "Message",
     "MessageRole",

@@ -23,3 +23,22 @@ class Report(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    @classmethod
+    def failed(
+        cls,
+        run_id: str,
+        error: str,
+        *,
+        source: Any = None,
+        events: list[Event] | None = None,
+    ) -> "Report":
+        return cls(
+            run_id=run_id,
+            status="failed",
+            messages=list(source.messages) if source is not None else [],
+            tool_calls=list(source.tool_calls) if source is not None else [],
+            metrics=source.metrics if source is not None else {},
+            events=list(events) if events is not None else [],
+            errors=[error],
+        )

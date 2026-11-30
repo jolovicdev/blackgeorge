@@ -2,7 +2,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, field_serializer
 
-from blackgeorge.core.serialization import to_json_value
+from blackgeorge.utils import to_json_value
 
 
 class ToolCall(BaseModel):

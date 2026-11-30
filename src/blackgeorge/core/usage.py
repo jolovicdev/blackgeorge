@@ -1,5 +1,5 @@
 import math
-from typing import Any
+from typing import Any, TypeGuard
 
 from blackgeorge.core.report import Report
 
@@ -7,7 +7,7 @@ USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
 TOTAL_KEYS = ("cost_usd", *USAGE_KEYS)
 
 
-def _is_number(value: Any) -> bool:
+def is_non_negative_number(value: Any) -> TypeGuard[int | float]:
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
@@ -18,23 +18,18 @@ def _is_number(value: Any) -> bool:
 
 def add_token_usage(target: dict[str, Any], usage: dict[str, Any]) -> None:
     for key in USAGE_KEYS:
-        value = usage.get(key)
-        if _is_number(value):
+        if is_non_negative_number(value := usage.get(key)):
             target[key] = target.get(key, 0) + value
     if "total_tokens" not in usage:
-        prompt = usage.get("prompt_tokens")
-        completion = usage.get("completion_tokens")
-        if _is_number(prompt) and _is_number(completion):
+        prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if is_non_negative_number(prompt) and is_non_negative_number(completion):
             target["total_tokens"] = target.get("total_tokens", 0) + prompt + completion
 
 
 def record_turn(
-    metrics: dict[str, Any],
-    totals: dict[str, Any],
-    usage: dict[str, Any],
-    cost_usd: float,
+    metrics: dict[str, Any], totals: dict[str, Any], usage: dict[str, Any], cost_usd: float
 ) -> None:
-    safe_cost = cost_usd if _is_number(cost_usd) else 0.0
+    safe_cost = cost_usd if is_non_negative_number(cost_usd) else 0.0
     metrics["cost_usd"] = metrics.get("cost_usd", 0.0) + safe_cost
     totals["cost_usd"] = totals.get("cost_usd", 0.0) + safe_cost
     add_token_usage(metrics.setdefault("usage", {}), usage)
@@ -43,11 +38,9 @@ def record_turn(
 
 def totals_from_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
     totals: dict[str, Any] = {}
-    cost = metrics.get("cost_usd")
-    if _is_number(cost):
+    if is_non_negative_number(cost := metrics.get("cost_usd")):
         totals["cost_usd"] = cost
-    usage = metrics.get("usage")
-    if isinstance(usage, dict):
+    if isinstance(usage := metrics.get("usage"), dict):
         add_token_usage(totals, usage)
     return totals
 
@@ -55,16 +48,12 @@ def totals_from_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
 def restore_totals(totals: dict[str, Any], stored: Any) -> None:
     if totals or not isinstance(stored, dict):
         return
-    for key in TOTAL_KEYS:
-        value = stored.get(key)
-        if _is_number(value):
-            totals[key] = value
+    totals.update({k: v for k in TOTAL_KEYS if is_non_negative_number(v := stored.get(k))})
 
 
 def run_metrics(totals: dict[str, Any]) -> dict[str, Any]:
     metrics: dict[str, Any] = {"cost_usd": totals.get("cost_usd", 0.0)}
-    usage = {key: totals[key] for key in USAGE_KEYS if key in totals}
-    if usage:
+    if usage := {k: totals[k] for k in USAGE_KEYS if k in totals}:
         metrics["usage"] = usage
     return metrics
 

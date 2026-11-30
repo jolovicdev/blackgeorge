@@ -20,19 +20,17 @@ class EventBus:
         self._handlers.setdefault(event_type, []).append(handler)
 
     def unsubscribe(self, event_type: str, handler: EventHandler) -> None:
-        handlers = self._handlers.get(event_type)
-        if handlers is None:
-            return
-        self._handlers[event_type] = [
-            registered for registered in handlers if registered != handler
-        ]
-        if not self._handlers[event_type]:
+        remaining = [h for h in self._handlers.get(event_type, ()) if h != handler]
+        if remaining:
+            self._handlers[event_type] = remaining
+        else:
             self._handlers.pop(event_type, None)
 
+    def _matching_handlers(self, event_type: str) -> list[EventHandler]:
+        return [*self._handlers.get(event_type, ()), *self._handlers.get("*", ())]
+
     def emit(self, event: Event) -> None:
-        handlers = list(self._handlers.get(event.type, []))
-        handlers.extend(self._handlers.get("*", []))
-        for handler in handlers:
+        for handler in self._matching_handlers(event.type):
             try:
                 result = handler(event)
             except Exception as exc:
@@ -42,10 +40,7 @@ class EventBus:
                 self._run_async(result, event.type, event.run_id)
 
     def _run_async(
-        self,
-        awaitable: Awaitable[Any],
-        event_type: str | None,
-        run_id: str | None = None,
+        self, awaitable: Awaitable[Any], event_type: str | None, run_id: str | None = None
     ) -> None:
         try:
             loop = asyncio.get_running_loop()
@@ -60,30 +55,23 @@ class EventBus:
             except Exception as exc:
                 self._record_error(event_type, exc)
             return
-        task = asyncio.ensure_future(awaitable, loop=loop)
-        self._track_task(task, event_type, run_id)
+        self._track_task(asyncio.ensure_future(awaitable, loop=loop), event_type, run_id)
 
     def _track_task(
-        self,
-        task: asyncio.Future[Any],
-        event_type: str | None,
-        run_id: str | None = None,
+        self, task: asyncio.Future[Any], event_type: str | None, run_id: str | None = None
     ) -> None:
         self._pending[task] = (event_type, run_id)
         task.add_done_callback(self._handle_task)
 
     def _handle_task(self, task: asyncio.Future[Any]) -> None:
         event_type, _ = self._pending.pop(task, (None, None))
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is not None:
+        if not task.cancelled() and (exc := task.exception()) is not None:
             self._record_error(event_type, exc)
 
     def _record_error(self, event_type: str | None, exc: BaseException) -> None:
         handler_error = exc if isinstance(exc, Exception) else Exception(str(exc))
         self._errors.append(EventHandlerError(event_type or "unknown", handler_error))
-        payload = {"error": str(exc), "error_type": type(exc).__name__}
+        payload: dict[str, Any] = {"error": str(exc), "error_type": type(exc).__name__}
         if event_type is not None:
             payload["event_type"] = event_type
         self._logger.error("event handler failed", **payload)
@@ -92,9 +80,7 @@ class EventBus:
         return await awaitable
 
     async def aemit(self, event: Event) -> None:
-        handlers = list(self._handlers.get(event.type, []))
-        handlers.extend(self._handlers.get("*", []))
-        for handler in handlers:
+        for handler in self._matching_handlers(event.type):
             try:
                 result = handler(event)
                 if isinstance(result, Awaitable):
@@ -111,24 +97,18 @@ class EventBus:
         self._errors.clear()
 
     async def await_pending(
-        self,
-        *,
-        raise_on_error: bool = False,
-        run_id: str | None = None,
+        self, *, raise_on_error: bool = False, run_id: str | None = None
     ) -> list[EventHandlerError]:
         loop = asyncio.get_running_loop()
         current_task = asyncio.current_task(loop)
-        while True:
-            pending = [
-                future
-                for future, (_, task_run_id) in list(self._pending.items())
-                if not future.done()
-                and future.get_loop() is loop
-                and future is not current_task
-                and (run_id is None or task_run_id == run_id)
-            ]
-            if not pending:
-                break
+        while pending := [
+            f
+            for f, (_, task_run_id) in list(self._pending.items())
+            if not f.done()
+            and f.get_loop() is loop
+            and f is not current_task
+            and (run_id is None or task_run_id == run_id)
+        ]:
             await asyncio.gather(*pending, return_exceptions=True)
         if raise_on_error and self._errors:
             raise self._errors[0]

@@ -3,12 +3,7 @@ class BlackgeorgeError(Exception):
 
 
 class ContextLimitError(BlackgeorgeError):
-    def __init__(
-        self,
-        message: str,
-        model_registered: bool,
-        summary_attempted: bool,
-    ) -> None:
+    def __init__(self, message: str, model_registered: bool, summary_attempted: bool) -> None:
         self.model_registered = model_registered
         self.summary_attempted = summary_attempted
         super().__init__(message)
@@ -16,10 +11,7 @@ class ContextLimitError(BlackgeorgeError):
 
 class ToolExecutionError(BlackgeorgeError):
     def __init__(
-        self,
-        tool_name: str,
-        message: str,
-        original_exception: Exception | None = None,
+        self, tool_name: str, message: str, original_exception: Exception | None = None
     ) -> None:
         self.tool_name = tool_name
         self.original_exception = original_exception

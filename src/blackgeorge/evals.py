@@ -48,40 +48,31 @@ async def aevaluate(
     results: list[EvalResult] = []
     for case in cases:
         report = await desk.arun(runner, case.job)
-        score = None
-        judge_failed = False
-        if judge is not None and rubric is not None and report.status == "completed":
-            answer = report.content if report.content is not None else report.data
-            judge_report = await desk.arun(
-                judge,
-                Job(
-                    input={
-                        "rubric": rubric,
-                        "task": case.job.input,
-                        "answer": answer,
-                    },
-                    expected_output="A score from 0.0 to 1.0 with reasoning",
-                    response_schema=JudgeScore,
-                ),
-            )
-            score = 0.0
-            if judge_report.status == "completed" and judge_report.data is not None:
-                score = float(judge_report.data.score)
-            else:
-                judge_failed = True
+        score: float | None = None
         failures: list[str] = []
         if report.status != "completed":
             failures.append(f"status: expected completed, got {report.status}")
+        elif judge is not None and rubric is not None:
+            answer = report.content if report.content is not None else report.data
+            judge_job = Job(
+                input={"rubric": rubric, "task": case.job.input, "answer": answer},
+                expected_output="A score from 0.0 to 1.0 with reasoning",
+                response_schema=JudgeScore,
+            )
+            judge_report = await desk.arun(judge, judge_job)
+            if judge_report.status == "completed" and judge_report.data is not None:
+                score = float(judge_report.data.score)
+                if score < min_score:
+                    failures.append(f"score {score:.2f} below {min_score:.2f}")
+            else:
+                score = 0.0
+                failures.append("judge run failed")
         content = report.content or ""
-        for needle in case.contains:
-            if needle not in content:
-                failures.append(f"missing content substring: {needle!r}")
+        failures.extend(
+            f"missing content substring: {n!r}" for n in case.contains if n not in content
+        )
         if case.check is not None and not case.check(report):
             failures.append("check returned False")
-        if judge_failed:
-            failures.append("judge run failed")
-        elif score is not None and score < min_score:
-            failures.append(f"score {score:.2f} below {min_score:.2f}")
         results.append(EvalResult(case.name, not failures, tuple(failures), report, score))
     return results
 

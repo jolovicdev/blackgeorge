@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from blackgeorge.adapters.base import BaseModelAdapter
@@ -7,31 +7,22 @@ from blackgeorge.core.event import Event
 
 EventEmitter = Callable[[str, str, dict[str, Any]], None]
 
+_MIN_LIMITS: dict[str, int] = {
+    "max_tokens": 1,
+    "structured_output_retries": 0,
+    "max_iterations": 1,
+    "max_tool_calls": 0,
+    "num_retries": 0,
+    "max_context_messages": 1,
+    "max_cost_usd": 0,
+}
 
-def validate_execution_limits(
-    *,
-    max_tokens: int | None,
-    structured_output_retries: int,
-    max_iterations: int,
-    max_tool_calls: int,
-    num_retries: int,
-    max_context_messages: int | None,
-    max_cost_usd: float | None,
-) -> None:
-    if max_tokens is not None and max_tokens < 1:
-        raise ValueError("max_tokens must be >= 1")
-    if structured_output_retries < 0:
-        raise ValueError("structured_output_retries must be >= 0")
-    if max_iterations < 1:
-        raise ValueError("max_iterations must be >= 1")
-    if max_tool_calls < 0:
-        raise ValueError("max_tool_calls must be >= 0")
-    if num_retries < 0:
-        raise ValueError("num_retries must be >= 0")
-    if max_context_messages is not None and max_context_messages < 1:
-        raise ValueError("max_context_messages must be >= 1")
-    if max_cost_usd is not None and max_cost_usd < 0:
-        raise ValueError("max_cost_usd must be >= 0")
+
+def validate_execution_limits(**limits: int | float | None) -> None:
+    for name, minimum in _MIN_LIMITS.items():
+        value = limits.get(name)
+        if value is not None and value < minimum:
+            raise ValueError(f"{name} must be >= {minimum}")
 
 
 @dataclass(frozen=True)
@@ -55,22 +46,12 @@ class RunConfig:
     usage_totals: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        validate_execution_limits(
-            max_tokens=self.max_tokens,
-            structured_output_retries=self.structured_output_retries,
-            max_iterations=self.max_iterations,
-            max_tool_calls=self.max_tool_calls,
-            num_retries=self.num_retries,
-            max_context_messages=self.max_context_messages,
-            max_cost_usd=self.max_cost_usd,
-        )
+        validate_execution_limits(**{k: getattr(self, k) for k in _MIN_LIMITS})
 
     def with_overrides(self, **kwargs: Any) -> "RunConfig":
-        current = dict(self.__dict__)
-        if "stream_options" not in kwargs and current.get("stream_options") is not None:
-            current["stream_options"] = dict(current["stream_options"])
-        current.update(kwargs)
-        return RunConfig(**current)
+        if "stream_options" not in kwargs and self.stream_options is not None:
+            kwargs["stream_options"] = dict(self.stream_options)
+        return replace(self, **kwargs)
 
     def model_name(self, worker_model: str | None) -> str:
         return worker_model or self.default_model or ""
